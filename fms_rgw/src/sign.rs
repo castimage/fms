@@ -291,11 +291,16 @@ pub async fn mw_sign(
     // Limited收集，超限则 413，utf-8校验(失败则 400，仅文本型Content-Type)
     let body = std::mem::take(req.body_mut());
     let limited = Limited::new(body, max_body_bytes + 1);
-    let collected = match limited.collect().await {
-        Ok(c) => c.to_bytes(),
-        Err(_) => {
-            tracing::warn!(trace_id = %trace_id, "签名中间件：请求体实际超限");
+    let read_timeout = std::time::Duration::from_secs(state.cfg.server.body_read_timeout_secs);
+    let collected = match tokio::time::timeout(read_timeout, limited.collect()).await {
+        Ok(Ok(c)) => c.to_bytes(),
+        Ok(Err(_)) => {
+            tracing::warn!(trace_id = %trace_id, "签名中间件：请求体读取失败或超限");
             return error_response(GatewayError::PayloadTooLarge, &trace_id);
+        }
+        Err(_) => {
+            tracing::warn!(trace_id = %trace_id, "签名中间件：请求体读取超时");
+            return error_response(GatewayError::RequestTimeout, &trace_id);
         }
     };
     // Content-Type判定(multipart/octet-stream为二进制文件上传，字节流非utf-8

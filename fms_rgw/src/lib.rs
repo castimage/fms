@@ -34,7 +34,7 @@ use axum::middleware;
 use axum::routing::{any, get};
 use circuit::CircuitState;
 use hyper::body::Incoming;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use hyper_util::service::TowerToHyperService;
 use rustls::crypto::ring;
@@ -421,7 +421,15 @@ pub async fn serve_with_shutdown(
     };
 
     // Router是Clone，每连接clone一份服务注入客户端ip，限流/日志/代理依赖
-    let builder = auto::Builder::new(TokioExecutor::new());
+    let mut builder = auto::Builder::new(TokioExecutor::new());
+    let header_read_timeout =
+        Duration::from_secs(state.cfg.server.header_read_timeout_secs);
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(header_read_timeout);
+    let tls_handshake_timeout =
+        Duration::from_secs(state.cfg.server.tls_handshake_timeout_secs);
     let conn_sem = Arc::new(Semaphore::new(max_conns));
     let mut shutdown_rx = shutdown_rx;
 
@@ -452,15 +460,20 @@ pub async fn serve_with_shutdown(
                 let shutdown_rx = shutdown_rx.clone();
                 tokio::spawn(async move {
                     match &tls_acceptor {
-                        Some(acceptor) => match acceptor.accept(stream).await {
-                            // tls，alpn由握手协商，h2/http1.1，auto按协商结果选协议
-                            Ok(tls_stream) => {
-                                serve_connection(&builder, router, peer, shutdown_rx, TokioIo::new(tls_stream)).await;
+                        Some(acceptor) => {
+                            match tokio::time::timeout(tls_handshake_timeout, acceptor.accept(stream)).await {
+                                // tls，alpn由握手协商，h2/http1.1，auto按协商结果选协议
+                                Ok(Ok(tls_stream)) => {
+                                    serve_connection(&builder, router, peer, shutdown_rx, TokioIo::new(tls_stream)).await;
+                                }
+                                Ok(Err(e)) => {
+                                    warn!(peer = %peer, error = %e, "TLS 握手失败");
+                                }
+                                Err(_) => {
+                                    warn!(peer = %peer, "TLS 握手超时");
+                                }
                             }
-                            Err(e) => {
-                                warn!(peer = %peer, error = %e, "TLS 握手失败");
-                            }
-                        },
+                        }
                         None => {
                             // 明文http(allow_insecure_fallback模式)，auto默认http1
                             serve_connection(&builder, router, peer, shutdown_rx, TokioIo::new(stream)).await;

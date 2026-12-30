@@ -43,6 +43,7 @@ pub enum GatewayError {
     Forbidden(String), // 403, code 40300无权限(ws.rs ws Origin白名单拒绝时构造)
     NotFound(String),   // 404, code 40400不存在
     MethodNotAllowed,   // 405, code 40500方法不允许，TRACE等显式禁用
+    RequestTimeout,     // 408, code 40800请求头或请求体读取超限
     PayloadTooLarge,    // 413, code 40001请求体超限
     RateLimited {
         retry_after_secs: u64,
@@ -63,6 +64,7 @@ impl GatewayError {
             GatewayError::Forbidden(_) => StatusCode::FORBIDDEN,
             GatewayError::NotFound(_) => StatusCode::NOT_FOUND,
             GatewayError::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
+            GatewayError::RequestTimeout => StatusCode::REQUEST_TIMEOUT,
             GatewayError::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             GatewayError::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
             GatewayError::CircuitOpen { .. }
@@ -82,6 +84,7 @@ impl GatewayError {
             GatewayError::Forbidden(_) => 40300,
             GatewayError::NotFound(_) => 40400,
             GatewayError::MethodNotAllowed => 40500,
+            GatewayError::RequestTimeout => 40800,
             GatewayError::RateLimited { .. } => 42900,
             GatewayError::CircuitOpen { .. } => 50300,
             GatewayError::UpstreamUnavailable
@@ -97,6 +100,7 @@ impl GatewayError {
             | GatewayError::NotFound(m)
             | GatewayError::Internal(m) => m.clone(),
             GatewayError::MethodNotAllowed => "method not allowed".to_string(),
+            GatewayError::RequestTimeout => "请求超时".to_string(),
             GatewayError::Unauthorized => "未认证".to_string(),
             GatewayError::TokenExpired => "token 过期".to_string(),
             GatewayError::PayloadTooLarge => "请求体超限".to_string(),
@@ -334,6 +338,10 @@ mod tests {
         assert_eq!(
             error_response(GatewayError::MethodNotAllowed, "t").status(),
             StatusCode::METHOD_NOT_ALLOWED
+        );
+        assert_eq!(
+            error_response(GatewayError::RequestTimeout, "t").status(),
+            StatusCode::REQUEST_TIMEOUT
         );
         // 413 / 500 / 404
         assert_eq!(

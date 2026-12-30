@@ -149,6 +149,21 @@ fn apply_env_overrides_with(cfg: &mut Config, get_env: &dyn Fn(&str) -> Option<S
     {
         cfg.server.block_crawlers = v == "true";
     }
+    override_u64(
+        &mut cfg.server.header_read_timeout_secs,
+        "FMS_RGW_HEADER_READ_TIMEOUT",
+        get_env,
+    );
+    override_u64(
+        &mut cfg.server.body_read_timeout_secs,
+        "FMS_RGW_BODY_READ_TIMEOUT",
+        get_env,
+    );
+    override_u64(
+        &mut cfg.server.tls_handshake_timeout_secs,
+        "FMS_RGW_TLS_HANDSHAKE_TIMEOUT",
+        get_env,
+    );
     override_str(&mut cfg.static_cfg.dir, "FMS_RGW_STATIC_DIR", get_env);
     if let Some(v) = get_env("FMS_RGW_TLS_CERT")
         && !v.is_empty()
@@ -278,6 +293,12 @@ pub struct ServerCfg {
     pub max_connections: usize,
     /// 优雅关闭宽限期，停止accept后等待in-flight请求完成的最长时限，超时强制退出，默认10s
     pub graceful_shutdown_secs: u64,
+    /// HTTP/1 请求头读取总时限，默认10s，防止慢速连接长期占用并发槽位
+    pub header_read_timeout_secs: u64,
+    /// 普通 HTTP 请求体读取总时限，默认30s，由签名中间件在缓冲阶段统一约束
+    pub body_read_timeout_secs: u64,
+    /// TLS 握手总时限，默认10s，超时关闭连接并释放并发许可
+    pub tls_handshake_timeout_secs: u64,
     /// 请求体上限，content-length声明和实际缓冲双重校验，超限返回413，
     /// websocket握手声明长度复用，默认10mb
     ///
@@ -336,6 +357,9 @@ impl Default for ServerCfg {
             listen: "0.0.0.0:8080".to_string(),
             max_connections: 8192,
             graceful_shutdown_secs: 10,
+            header_read_timeout_secs: 10,
+            body_read_timeout_secs: 30,
+            tls_handshake_timeout_secs: 10,
             // 与filter::MAX_BODY_BYTES同源，10mb，两处默认值须一致
             max_body_bytes: MAX_BODY_BYTES,
             compression: CompressionCfg::default(),
@@ -839,6 +863,9 @@ mod tests {
         assert_eq!(cfg.static_cfg.dir, "./static");
         assert_eq!(cfg.server.max_connections, 8192);
         assert_eq!(cfg.server.graceful_shutdown_secs, 10);
+        assert_eq!(cfg.server.header_read_timeout_secs, 10);
+        assert_eq!(cfg.server.body_read_timeout_secs, 30);
+        assert_eq!(cfg.server.tls_handshake_timeout_secs, 10);
         assert_eq!(cfg.server.max_body_bytes, 10 * 1024 * 1024);
         assert_eq!(cfg.limits.window_secs, 60);
         assert_eq!(cfg.limits.cleanup_interval_secs, 60);
@@ -980,6 +1007,9 @@ mod tests {
             "FMS_RGW_LOG_SKIP_PATHS" => Some("/healthz, /internal/".to_string()),
             "FMS_RGW_TRACE_SAMPLE_RATE" => Some("100".to_string()),
             "FMS_RGW_RATELIMIT_SKIP_PATHS" => Some("/healthz, /favicon".to_string()),
+            "FMS_RGW_HEADER_READ_TIMEOUT" => Some("7".to_string()),
+            "FMS_RGW_BODY_READ_TIMEOUT" => Some("17".to_string()),
+            "FMS_RGW_TLS_HANDSHAKE_TIMEOUT" => Some("5".to_string()),
             _ => None,
         });
         assert_eq!(cfg.server.listen, "0.0.0.0:9090");
@@ -1039,6 +1069,9 @@ mod tests {
             vec!["/healthz", "/favicon"],
             "FMS_RGW_RATELIMIT_SKIP_PATHS 逗号分隔覆盖默认列表(去空白)"
         );
+        assert_eq!(cfg.server.header_read_timeout_secs, 7);
+        assert_eq!(cfg.server.body_read_timeout_secs, 17);
+        assert_eq!(cfg.server.tls_handshake_timeout_secs, 5);
         // 未覆盖字段保持默认
         assert_eq!(cfg.upstream.request_timeout_secs, 30);
         assert_eq!(cfg.limits.ip_per_window, 100);

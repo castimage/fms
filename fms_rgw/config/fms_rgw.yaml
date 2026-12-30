@@ -8,6 +8,12 @@ server:
   max_connections: 8192
   # 优雅关闭宽限期：停止 accept 后等待 in-flight 请求完成的最长时限，超时强制退出
   graceful_shutdown_secs: 10
+  # HTTP/1 请求头读取总时限，超时关闭连接并释放并发槽位
+  header_read_timeout_secs: 10
+  # 普通 HTTP 请求体读取总时限，超时返回 408，不进入上游代理
+  body_read_timeout_secs: 30
+  # TLS 握手总时限，超时关闭连接并释放并发许可
+  tls_handshake_timeout_secs: 10
   # 请求体上限（Content-Length 声明与实际缓冲双重校验，超限 413；WS 握手复用）：
   # 须与后端 fms.security.max-body-bytes 对齐，且恒大于 fms.file.max-size-bytes（8MB 留 multipart 余量）
   max_body_bytes: 10485760
