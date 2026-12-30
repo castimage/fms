@@ -51,10 +51,18 @@ pub fn apply_security_headers(resp: &mut Response<Body>, is_tls: bool) {
     const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
         img-src 'self' data: blob: https:; connect-src 'self' ws: wss:; font-src 'self'; \
         object-src 'none'; base-uri 'self'; frame-ancestors 'self'; form-action 'self'";
+    const ATTACHMENT_CSP: &str = "default-src 'none'; sandbox; frame-ancestors 'none'";
+    let attachment = resp
+        .headers()
+        .get(CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim_start().to_ascii_lowercase().starts_with("attachment"));
     resp.headers_mut()
-        .insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP));
-    resp.headers_mut()
-        .insert(X_FRAME_OPTIONS, HeaderValue::from_static("SAMEORIGIN"));
+        .insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(if attachment { ATTACHMENT_CSP } else { CSP }));
+    resp.headers_mut().insert(
+        X_FRAME_OPTIONS,
+        HeaderValue::from_static(if attachment { "DENY" } else { "SAMEORIGIN" }),
+    );
     resp.headers_mut()
         .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     resp.headers_mut().insert(
@@ -79,6 +87,7 @@ pub(crate) const X_FMS_USER_ID: HeaderName = HeaderName::from_static("x-fms-user
 pub(crate) const X_FMS_ROLE: HeaderName = HeaderName::from_static("x-fms-role");
 const X_TRACE_ID: HeaderName = HeaderName::from_static("x-trace-id");
 const CONTENT_SECURITY_POLICY: HeaderName = HeaderName::from_static("content-security-policy");
+const CONTENT_DISPOSITION: HeaderName = HeaderName::from_static("content-disposition");
 const X_FRAME_OPTIONS: HeaderName = HeaderName::from_static("x-frame-options");
 const X_CONTENT_TYPE_OPTIONS: HeaderName = HeaderName::from_static("x-content-type-options");
 const REFERRER_POLICY: HeaderName = HeaderName::from_static("referrer-policy");
@@ -187,6 +196,24 @@ mod tests {
                 .get("strict-transport-security")
                 .and_then(|v| v.to_str().ok()),
             Some("max-age=31536000; includeSubDomains")
+        );
+    }
+
+    #[test]
+    fn attachment_response_gets_sandboxed_csp() {
+        let mut resp = Response::new(Body::empty());
+        resp.headers_mut().insert(
+            CONTENT_DISPOSITION,
+            HeaderValue::from_static("attachment; filename*=UTF-8''report.pdf"),
+        );
+        apply_security_headers(&mut resp, false);
+        assert_eq!(
+            resp.headers().get(CONTENT_SECURITY_POLICY).and_then(|v| v.to_str().ok()),
+            Some("default-src 'none'; sandbox; frame-ancestors 'none'")
+        );
+        assert_eq!(
+            resp.headers().get(X_FRAME_OPTIONS).and_then(|v| v.to_str().ok()),
+            Some("DENY")
         );
     }
 }

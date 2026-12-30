@@ -11,6 +11,7 @@ import net.castimage.fms_backend.Mapper.DocumentMapper;
 import net.castimage.fms_backend.Mapper.ParamMapper;
 import net.castimage.fms_backend.Model.ApiResponse;
 import net.castimage.fms_backend.Model.vo.PublicDocumentMeta;
+import net.castimage.fms_backend.Utils.FileTypeSniffer;
 import net.castimage.fms_backend.Utils.SandboxRoleHint;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
@@ -92,6 +93,19 @@ public class PublicController {
             log.warn("公开背景图磁盘文件丢失 id={} path={}", id, meta.storagePath());
             throw new NotFoundException("文件不存在或不可公开访问");
         }
+        int dot = meta.storagePath().lastIndexOf('.');
+        String ext = dot < 0 ? "" : meta.storagePath().substring(dot + 1);
+        String contentType;
+        try {
+            contentType = FileTypeSniffer.isPublicImage(ext)
+                    ? FileTypeSniffer.detect(path, ext) : null;
+        } catch (IOException e) {
+            contentType = null;
+        }
+        if (contentType == null) {
+            log.warn("公开背景图类型不符合图片白名单 id={}", id);
+            throw new NotFoundException("文件不存在或不可公开访问");
+        }
 
         byte[] bytes;
         try {
@@ -102,21 +116,11 @@ public class PublicController {
         }
 
         return ResponseEntity.ok()
-                .contentType(parseMediaType(meta.contentType()))
+                .contentType(MediaType.parseMediaType(contentType))
                 .header(HttpHeaders.CACHE_CONTROL, "public, max-age=" + PUBLIC_FILE_CACHE_SECONDS)
+                .header("X-Content-Type-Options", "nosniff")
+                .header("Content-Security-Policy", "default-src 'none'; sandbox; frame-ancestors 'none'")
                 .contentLength(bytes.length)
                 .body(bytes);
-    }
-
-    /** 存量 mime 可能非法，解析失败回落 octet-stream，不阻断匿名读取 */
-    private MediaType parseMediaType(String contentType) {
-        if (contentType == null || contentType.isBlank()) {
-            return MediaType.APPLICATION_OCTET_STREAM;
-        }
-        try {
-            return MediaType.parseMediaType(contentType);
-        } catch (Exception e) {
-            return MediaType.APPLICATION_OCTET_STREAM;
-        }
     }
 }

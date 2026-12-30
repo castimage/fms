@@ -16,6 +16,7 @@ import net.castimage.fms_backend.Model.entity.Document;
 import net.castimage.fms_backend.Model.entity.User;
 import net.castimage.fms_backend.Model.vo.DocumentView;
 import net.castimage.fms_backend.Service.FileService;
+import net.castimage.fms_backend.Utils.FileTypeSniffer;
 import net.castimage.fms_backend.Utils.RequestContext;
 import net.castimage.fms_backend.Utils.UuidV7;
 import org.springframework.stereotype.Service;
@@ -104,6 +105,17 @@ public class FileServiceImpl implements FileService {
             log.error("附件写盘失败 path={} msg={}", storagePath, e.getMessage());
             throw new net.castimage.fms_backend.Exception.InternalServerException("文件存储失败");
         }
+        String detectedType;
+        try {
+            detectedType = FileTypeSniffer.detect(resolveStored(storagePath), ext);
+        } catch (IOException e) {
+            deleteQuietly(storagePath);
+            throw new InternalServerException("文件类型校验失败");
+        }
+        if (detectedType == null) {
+            deleteQuietly(storagePath);
+            throw new BadRequestException("文件内容与扩展名不匹配或文本编码非法");
+        }
 
         Document doc = new Document();
         doc.setId(id);
@@ -112,7 +124,7 @@ public class FileServiceImpl implements FileService {
         doc.setBusinessId(businessId);
         doc.setFileName(originalName);
         doc.setFileSize(file.getSize());
-        doc.setContentType(file.getContentType() == null ? "application/octet-stream" : file.getContentType());
+        doc.setContentType(detectedType);
         doc.setStoragePath(storagePath);
         doc.setSha256(sha256);
         doc.setUploaderId(RequestContext.requireUserId());
@@ -162,7 +174,17 @@ public class FileServiceImpl implements FileService {
             log.warn("附件完整性复验失败 id={} path={}（sha256 不一致，拒绝下载）", id, doc.getStoragePath());
             throw new InternalServerException("附件文件已损坏，请联系管理员");
         }
-        return new FilePayload(doc.getFileName(), doc.getContentType(), doc.getFileSize(), path);
+        String detectedType;
+        try {
+            detectedType = FileTypeSniffer.detect(path, extensionOf(doc.getStoragePath()));
+        } catch (IOException e) {
+            throw new InternalServerException("附件文件已损坏，请联系管理员");
+        }
+        if (detectedType == null) {
+            log.warn("附件类型复验失败 id={} path={}", id, doc.getStoragePath());
+            throw new InternalServerException("附件文件类型异常，请联系管理员");
+        }
+        return new FilePayload(doc.getFileName(), detectedType, doc.getFileSize(), path);
     }
 
     /** {@inheritDoc} */
