@@ -31,7 +31,8 @@ GRANT SELECT, INSERT, UPDATE ON budget.budget_plans, budget.budget_adjustments T
 GRANT SELECT ON budget.budget_plans, budget.budget_adjustments TO fms_viewer, fms_auditor, fms_report;
 
 GRANT SELECT, INSERT, UPDATE ON wf.definitions TO fms_operator;
--- 实例、任务与事件仅允许只读直查，写入统一经SECURITY DEFINER引擎函数，避免绕过节点状态机
+-- 实例、任务与事件仅允许只读直查，先收回存量库旧授权，写入统一经SECURITY DEFINER引擎函数，避免绕过节点状态机
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON wf.instances, wf.tasks, wf.task_events FROM fms_operator;
 GRANT SELECT ON wf.instances, wf.tasks, wf.task_events TO fms_operator;
 GRANT SELECT ON wf.definitions, wf.instances, wf.tasks, wf.task_events TO fms_viewer, fms_auditor, fms_report;
 

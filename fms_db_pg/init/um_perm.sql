@@ -4,7 +4,7 @@
 
 -- 执行顺序由 deploy/init/fms_init.sh 白名单调度，全部 DDL/种子幂等可重跑
 
--- 种子常量，ADMIN_UID=00000000-0000-7000-0000-000000000001、COMPANY_UID=00000000-0000-7000-0000-000000000010，模块 id 常量 …500 起、权限生成器 0x60c，1548 十进制起 141 条（seed_system 存量 12 条占 …600-…60b）
+-- 种子常量，ADMIN_UID=00000000-0000-7000-0000-000000000001、COMPANY_UID=00000000-0000-7000-0000-000000000010，模块id常量…500起、权限生成器0x60c，1548十进制起143条（seed_system存量12条占…600-…60b）
 
 SET ROLE fms_admin;
 
@@ -217,7 +217,7 @@ CREATE INDEX IF NOT EXISTS ix_permissions_req    ON um.permissions USING GIN (re
 -- 兼容性结论，现有 12 条种子与 role_perm 全部保留，新增列除 identifier NOT NULL 外均可空/有默认值，uk_permissions_code(code) 保留不删
 
 -- 权限种子（按子模块动作矩阵生成，code=identifier 兼容 uk_permissions_code，全部 ON CONFLICT 幂等）
--- 显式 id 常量 …60c-…698 顺序分配（seed_system 存量 12 条占 …600-…60b，生成器从 0x60c 起 141 条），pg 核心无 uuid 算术运算符，计数器用 to_hex/lpad 文本合成保序常数（十进制 1548 = 0x60c）
+-- 显式id常量…60c-…69a顺序分配（seed_system存量12条占…600-…60b，生成器从0x60c起143条），pg核心无uuid算术运算符，计数器用to_hex/lpad文本合成保序常数（十进制1548=0x60c）
 DO $$
 DECLARE
     m record; a text; v_actions text[];
@@ -254,7 +254,16 @@ BEGIN
             ELSE ARRAY['view','create','update','delete']
         END CASE;
         FOREACH a IN ARRAY v_actions LOOP
+            -- 已有权限保留原主键，缺失动作取当前序列首个空闲主键，避免存量库重跑时与后续权限冲突
+            IF EXISTS (SELECT 1 FROM um.permissions WHERE code = m.identifier || '.' || a) THEN
+                v_seq := v_seq + 1;
+                CONTINUE;
+            END IF;
             v_next := ('00000000-0000-7000-0000-' || lpad(to_hex(v_seq), 12, '0'))::uuid;
+            WHILE EXISTS (SELECT 1 FROM um.permissions WHERE id = v_next) LOOP
+                v_seq := v_seq + 1;
+                v_next := ('00000000-0000-7000-0000-' || lpad(to_hex(v_seq), 12, '0'))::uuid;
+            END LOOP;
             v_seq := v_seq + 1;
             INSERT INTO um.permissions (id, company_id, module_id, code, identifier, name,
                                         resource_type, action, permission_type, is_enabled, is_system)
