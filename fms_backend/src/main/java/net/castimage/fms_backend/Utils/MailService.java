@@ -17,9 +17,8 @@ import java.time.format.DateTimeFormatter;
 import java.util.Properties;
 
 /**
- * 邮件发送服务，密码找回闭环，sendPasswordReset 封装 JavaMailSender，enabled=false
- * 或 smtp 未配置时静默跳过，recovery 仍返回票据，兼容旧契约，发送失败仅 WARN 不阻断
- * 主流程，与登录审计落库失败同策略，邮件是尽力而为的送达通道，票据本身已随响应返回。
+ * 邮件发送服务，密码找回闭环，sendPasswordReset 封装 JavaMailSender，仅在启用且实际发送成功时返回 true，
+ * enabled=false 或 smtp 未配置时返回 false，找回接口不向响应返回票据，只有邮件送达成功才登记一次性票据。
  *
  * sender 解析，优先取 spring.mail.* 自动装配的 JavaMailSender（spring-boot-starter-mail，
  * host 为空时无 bean，ObjectProvider 兜底），缺 bean 时按运行时 smtp 配置自建。
@@ -49,25 +48,25 @@ public class MailService {
     private final ParamMapper paramMapper;
 
     /**
-     * 发送密码重置邮件，票据 + 有效期，enabled=false / smtp 未配置 / 发送异常一律
-     * 静默或 WARN 返回，不抛错，找回主流程的票据已在响应中返回，邮件只是辅助送达。
+     * 发送密码重置邮件，票据 + 有效期，enabled=false / smtp 未配置 / 发送异常时返回 false，
+     * 不抛错，调用方据此决定是否登记票据，未送达的票据不可使用。
      *
      * @param loginName 登录名，正文占位符
      * @param email     目标邮箱，用户自报、经 recovery_lookup 盲索引命中
      * @param ticket    一次性重置票据
      * @param expireAt  票据有效期
      */
-    public void sendPasswordReset(String loginName, String email, String ticket, LocalDateTime expireAt) {
+    public boolean sendPasswordReset(String loginName, String email, String ticket, LocalDateTime expireAt) {
         FmsProperties.Mail mail = fmsProperties.getMail();
         if (!mail.isEnabled()) {
-            return; // 未启用，静默返回，兼容旧契约，recovery 仍返回票据
+            return false;
         }
         try {
             JavaMailSender sender = resolveSender();
             if (sender == null) {
                 log.warn("邮件已启用但 SMTP 未配置（spring.mail.host 与 fms.mail.host 均为空），跳过发送 to={}",
                         maskEmail(email));
-                return;
+                return false;
             }
 
             String body = mail.getResetBodyTemplate()
@@ -83,12 +82,14 @@ public class MailService {
             helper.setText(body);
             sender.send(mime);
             log.info("密码重置邮件已发送至 {}", maskEmail(email));
+            return true;
         } catch (Exception e) {
-            // 与登录审计同策略，发送失败仅 WARN，不阻断主流程，票据已随响应返回。
+            // 发送失败仅记录告警，调用方不会登记票据。
 
             // catch Exception 而非 RuntimeException，MimeMessageHelper 抛 checked
             // jakarta.mail.MessagingException，发送链路任何异常都归入同一"尽力而为"语义
-            log.warn("密码重置邮件发送失败（不影响找回流程）: to={} err={}", maskEmail(email), e.getMessage());
+            log.warn("密码重置邮件发送失败: to={} err={}", maskEmail(email), e.getMessage());
+            return false;
         }
     }
 

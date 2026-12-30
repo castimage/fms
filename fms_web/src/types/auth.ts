@@ -71,16 +71,6 @@ export interface RefreshRequest {
   refreshToken: string
 }
 
-/**
- * 密码找回响应，不存在时同样返回票据占位，防用户名探测，邮件链路已闭环，
- * 命中且邮件启用时服务端已向请求邮箱发送重置邮件，前端统一提示"若账号存在，邮件已发送"
- */
-export interface RecoveryResponse {
-  /** 一次性重置票据 */
-  ticket: string
-  expiresAt: string
-}
-
 /** 自助改密请求，已认证端点，旧密码复验 + 新密码弱密码预检，令牌随请求携带，改密成功后服务端入黑名单 */
 export interface ChangePasswordRequest {
   /** 旧密码，bcrypt 复验 */

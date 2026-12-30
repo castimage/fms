@@ -49,6 +49,22 @@ class InMemoryCachePortTest {
     }
 
     @Test
+    void consumeReturnsValueOnlyOnceAndRemovesEntry() {
+        cache.set("fms:recovery:ticket", "uid", LONG_TTL);
+        assertEquals(Optional.of("uid"), cache.consume("fms:recovery:ticket"));
+        assertTrue(cache.consume("fms:recovery:ticket").isEmpty());
+        assertTrue(cache.get("fms:recovery:ticket").isEmpty());
+    }
+
+    @Test
+    void consumeDoesNotReturnExpiredEntry() throws InterruptedException {
+        cache.set("fms:recovery:ticket", "uid", SHORT_TTL);
+        Thread.sleep(80);
+        assertTrue(cache.consume("fms:recovery:ticket").isEmpty());
+        assertTrue(cache.get("fms:recovery:ticket").isEmpty());
+    }
+
+    @Test
     void ttlExpiryTreatsAsAbsent() throws InterruptedException {
         cache.set("k", "v", SHORT_TTL);
         Thread.sleep(80);

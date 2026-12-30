@@ -8,7 +8,6 @@ import type {
   ChangePasswordRequest,
   LoginRequest,
   LoginResponse,
-  RecoveryResponse,
   TotpEnableRequest,
   TotpSetupResponse,
   TotpVerifyRequest,
@@ -81,11 +80,11 @@ export function totpBackupCodes(): Promise<BackupCodesResponse> {
 }
 
 /**
- * 密码找回，防用户名探测，不存在同样返回票据占位，email 为加密盲索引校验字段，
- * 命中且服务端邮件启用时向该邮箱发重置邮件，未命中不发但响应一致
+ * 密码找回，响应不包含票据，命中且邮件实际送达时票据仅发送到目标邮箱，
+ * 未命中、邮件未启用或发送失败均返回同一受理结果
  */
-export function recovery(loginName: string, email: string): Promise<RecoveryResponse> {
-  return request<RecoveryResponse>(
+export function recovery(loginName: string, email: string): Promise<void> {
+  return request<void>(
     { url: '/auth/recovery', method: 'post', data: { loginName, email } },
     { anonymous: true },
   )

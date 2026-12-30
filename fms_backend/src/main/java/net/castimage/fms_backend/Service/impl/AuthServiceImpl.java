@@ -20,7 +20,6 @@ import net.castimage.fms_backend.Model.dto.LoginResponse;
 import net.castimage.fms_backend.Model.dto.LogoutRequest;
 import net.castimage.fms_backend.Model.dto.RecoveryRequest;
 import net.castimage.fms_backend.Model.dto.RecoveryResetRequest;
-import net.castimage.fms_backend.Model.dto.RecoveryResponse;
 import net.castimage.fms_backend.Model.dto.RefreshRequest;
 import net.castimage.fms_backend.Model.dto.TotpEnableRequest;
 import net.castimage.fms_backend.Model.dto.TotpPasswordRequest;
@@ -41,11 +40,13 @@ import net.castimage.fms_backend.Utils.WeakPasswordFilter;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.Base64;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
@@ -56,6 +57,8 @@ import java.sql.SQLException;
 @Service
 @Slf4j
 public class AuthServiceImpl implements AuthService {
+
+    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
     /** last_login_at 写入格式，与 Jackson date-format 一致，pg timestamptz 隐式识别 */
     private static final DateTimeFormatter LOGIN_TS_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
@@ -446,29 +449,21 @@ public class AuthServiceImpl implements AuthService {
 
     @Override
     @Transactional
-    public RecoveryResponse recovery(RecoveryRequest req) {
+    public void recovery(RecoveryRequest req) {
         // email 为加密存储（bytea + hmac 盲索引），应用侧无法比对明文、也无法取出明文，
         // 且匿名期 rls is_self 恒拒、selectOne 恒空集，一致性校验走
         // auth.recovery_lookup 闸口，SECURITY DEFINER 直读盲索引
         UUID uid = authFunctionMapper.recoveryLookup(req.loginName(), req.email());
-        // 防用户名探测，用户不存在/email 不匹配同样返回票据占位（占位票据绑定随机 uuid，
-        // reset 时经 set_password 0 行落库并按无效票据处理，与真实票据不可区分）
-        String ticket = UuidV7.next().toString();
+        if (uid == null) {
+            return;
+        }
         LocalDateTime expireAt = LocalDateTime.now()
                 .plus(fmsProperties.getMfa().getRecoveryTicketTtl());
-        // 会话态经 CachePort 收敛，多实例共享，值=userId 字符串，set 为覆盖语义，
-        // 占位票据绑随机 uuid，与真实票据同结构不可区分，ttl 自动过期
-        cachePort.set(recoveryKey(ticket), (uid == null ? UuidV7.next() : uid).toString(),
-                fmsProperties.getMfa().getRecoveryTicketTtl());
-        // 邮件闭环，关键约束，邮箱加密存储无法取出明文，目标邮箱只能取请求体自报值，
-        // 仅当 recovery_lookup 命中，自报邮箱与盲索引一致，等于证明邮箱归属才发送，
-        // 未命中不发送，避免邮箱轰炸但响应与命中完全一致，防枚举口径不变。
-
-        // 发送失败在 MailService 内部仅 WARN，不影响票据返回
-        if (uid != null) {
-            mailService.sendPasswordReset(req.loginName(), req.email(), ticket, expireAt);
+        String ticket = newTicket();
+        if (mailService.sendPasswordReset(req.loginName(), req.email(), ticket, expireAt)) {
+            cachePort.set(recoveryKey(ticket), uid.toString(),
+                    fmsProperties.getMfa().getRecoveryTicketTtl());
         }
-        return new RecoveryResponse(ticket, expireAt);
     }
 
     @Override
@@ -476,16 +471,6 @@ public class AuthServiceImpl implements AuthService {
     public void recoveryReset(RecoveryResetRequest req, String ip, String userAgent) {
         // 会话态经 CachePort 收敛，多实例共享，ttl 过期即 key 消失，
         // 值损坏按无效票据处理，fail-closed，与无效/过期同语义
-        Optional<String> ticketUserId = cachePort.get(recoveryKey(req.ticket()));
-        if (ticketUserId.isEmpty()) {
-            throw new UnauthorizedException("票据无效或已过期，请重新发起找回");
-        }
-        UUID ticketOwner;
-        try {
-            ticketOwner = UUID.fromString(ticketUserId.get());
-        } catch (RuntimeException e) {
-            throw new UnauthorizedException("票据无效或已过期，请重新发起找回");
-        }
         authFunctionMapper.setRoleOperator();
         try {
             // 弱密码预检，长度二次校验 + 布隆预筛精确确认，命中 40001 拒绝写入
@@ -493,6 +478,16 @@ public class AuthServiceImpl implements AuthService {
                     fmsProperties.getSecurity().getPasswordMaxLength());
             weakPasswordFilter.rejectIfWeak(req.newPassword());
 
+            Optional<String> ticketUserId = cachePort.consume(recoveryKey(req.ticket()));
+            if (ticketUserId.isEmpty()) {
+                throw new UnauthorizedException("票据无效或已过期，请重新发起找回");
+            }
+            UUID ticketOwner;
+            try {
+                ticketOwner = UUID.fromString(ticketUserId.get());
+            } catch (RuntimeException e) {
+                throw new UnauthorizedException("票据无效或已过期，请重新发起找回");
+            }
             // auth.set_password（bcrypt 哈希写入，列级不可直写），占位票据对不存在的用户
             // 落库 0 行 RAISE「用户不存在」，与无效票据同语义处理，防二次账号探测
             try {
@@ -505,7 +500,7 @@ public class AuthServiceImpl implements AuthService {
                 }
                 throw e;
             }
-            cachePort.delete(recoveryKey(req.ticket())); // 票据一次性消费，原 recoveryTickets.remove，跨实例原子
+            authFunctionMapper.updateUser(ticketOwner, patch(JSONObject.of("must_change_pwd", false)));
             recordLogin(ticketOwner, null, true, null, ip, userAgent);
             log.info("用户 {} 已通过找回流程重置密码", ticketOwner);
         } finally {
@@ -697,11 +692,21 @@ public class AuthServiceImpl implements AuthService {
     private String issueMfaTicket(UUID userId, boolean weakPassword) {
         String ticket;
         do {
-            ticket = UuidV7.next().toString();
+            ticket = newTicket();
         } while (!cachePort.setIfAbsent(ticketKey(ticket), JSONObject.of(
                 "uid", userId.toString(), "weak", weakPassword).toJSONString(),
                 fmsProperties.getMfa().getTicketTtl()));
         return ticket;
+    }
+
+    /**
+     * 生成高熵票据，256 位系统安全随机数经无填充 URL 安全 base64 编码，
+     * 不包含时间信息，不能从上一张票据推算下一张票据。
+     */
+    private String newTicket() {
+        byte[] bytes = new byte[32];
+        SECURE_RANDOM.nextBytes(bytes);
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
     }
 
     /**

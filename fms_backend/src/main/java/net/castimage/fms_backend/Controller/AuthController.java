@@ -10,7 +10,6 @@ import net.castimage.fms_backend.Model.dto.LoginResponse;
 import net.castimage.fms_backend.Model.dto.LogoutRequest;
 import net.castimage.fms_backend.Model.dto.RecoveryRequest;
 import net.castimage.fms_backend.Model.dto.RecoveryResetRequest;
-import net.castimage.fms_backend.Model.dto.RecoveryResponse;
 import net.castimage.fms_backend.Model.dto.RefreshRequest;
 import net.castimage.fms_backend.Model.dto.TotpEnableRequest;
 import net.castimage.fms_backend.Model.dto.TotpPasswordRequest;
@@ -121,11 +120,12 @@ public class AuthController {
     }
 
     /**
-     * 密码找回（匿名）：登录名存在则发一次性重置票据。
+     * 密码找回（匿名）：命中且邮件送达时发送一次性重置票据，HTTP 响应只返回统一受理结果。
      */
     @PostMapping("/recovery")
-    public ApiResponse<RecoveryResponse> recovery(@RequestBody @Valid RecoveryRequest req) {
-        return ApiResponse.ok(authService.recovery(req)); // 不存在时同样返回票据占位，防用户名探测，
+    public ApiResponse<Void> recovery(@RequestBody @Valid RecoveryRequest req) {
+        authService.recovery(req);
+        return ApiResponse.ok(null);
     }
 
     /**

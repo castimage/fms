@@ -73,6 +73,11 @@ public class RedisCachePort implements CachePort {
     }
 
     @Override
+    public Optional<String> consume(String key) {
+        return Optional.ofNullable(redisTemplate.opsForValue().getAndDelete(key));
+    }
+
+    @Override
     public void delete(String key) {
         redisTemplate.delete(key); // key 不存在静默成功
     }

@@ -12,6 +12,8 @@ import org.springframework.mail.javamail.JavaMailSender;
 import java.time.LocalDateTime;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -22,8 +24,8 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
- * 邮件服务测试，enabled=false 静默跳过、smtp 未配置 WARN 跳过、发送成功/失败均不
- * 抛错，邮件是尽力而为的送达通道，票据已随响应返回，绝不允许拖垮找回接口，
+ * 邮件服务测试，enabled=false 静默跳过、smtp 未配置 WARN 跳过、发送成功返回 true、失败返回 false 且不
+ * 抛错，只有送达成功调用方才登记票据，绝不允许拖垮找回接口，
  * 运行时 smtp 参数（um.params smtp.*）优先于 yaml 配置，Web 改即生效语义。
  */
 class MailServiceTest {
@@ -48,15 +50,15 @@ class MailServiceTest {
 
     @Test
     void disabledSilentlyReturns() {
-        newService().sendPasswordReset("alice", "a@fms.local", "t-1", LocalDateTime.now());
+        assertFalse(newService().sendPasswordReset("alice", "a@fms.local", "t-1", LocalDateTime.now()));
         verifyNoInteractions(provider);
     }
 
     @Test
     void enabledWithoutSmtpWarnsAndSkips() {
         fmsProperties.getMail().setEnabled(true); // host 默认空 = 未配置
-        assertDoesNotThrow(() ->
-                newService().sendPasswordReset("alice", "a@fms.local", "t-1", LocalDateTime.now()));
+        assertFalse(assertDoesNotThrow(() ->
+                newService().sendPasswordReset("alice", "a@fms.local", "t-1", LocalDateTime.now())));
     }
 
     @Test
@@ -68,7 +70,7 @@ class MailServiceTest {
         when(sender.createMimeMessage()).thenReturn(mime);
         when(provider.getIfAvailable()).thenReturn(sender);
 
-        newService().sendPasswordReset("alice", "alice@fms.local", "t-1", LocalDateTime.now());
+        assertTrue(newService().sendPasswordReset("alice", "alice@fms.local", "t-1", LocalDateTime.now()));
         verify(sender).send(any(MimeMessage.class));
     }
 
@@ -83,8 +85,8 @@ class MailServiceTest {
         doThrow(new MailException("smtp down") {
         }).when(sender).send(any(MimeMessage.class));
 
-        assertDoesNotThrow(() ->
-                newService().sendPasswordReset("alice", "a@fms.local", "t-1", LocalDateTime.now()));
+        assertFalse(assertDoesNotThrow(() ->
+                newService().sendPasswordReset("alice", "a@fms.local", "t-1", LocalDateTime.now())));
     }
 
     @Test
@@ -95,8 +97,8 @@ class MailServiceTest {
         when(paramMapper.selectPublicParamValue(eq("smtp.host"), anyString())).thenReturn("runtime.fms.local");
         when(provider.getIfAvailable()).thenReturn(null);
 
-        assertDoesNotThrow(() ->
-                newService().sendPasswordReset("alice", "alice@fms.local", "t-1", LocalDateTime.now()));
+        assertFalse(assertDoesNotThrow(() ->
+                newService().sendPasswordReset("alice", "alice@fms.local", "t-1", LocalDateTime.now())));
         // 参数读取路径被调用，host/port/from 三键均走 paramOr
         verify(paramMapper).selectPublicParamValue(eq("smtp.host"), anyString());
         verify(paramMapper).selectPublicParamValue(eq("smtp.port"), anyString());
@@ -111,8 +113,8 @@ class MailServiceTest {
         fmsProperties.getMail().setHost("yaml.fms.local");
         when(provider.getIfAvailable()).thenReturn(null);
 
-        assertDoesNotThrow(() ->
-                newService().sendPasswordReset("alice", "alice@fms.local", "t-1", LocalDateTime.now()));
+        assertFalse(assertDoesNotThrow(() ->
+                newService().sendPasswordReset("alice", "alice@fms.local", "t-1", LocalDateTime.now())));
         // 参数缺失时仍会读取，读口调用，但回落 yaml，断言读取发生即可
         verify(paramMapper).selectPublicParamValue(eq("smtp.host"), anyString());
     }

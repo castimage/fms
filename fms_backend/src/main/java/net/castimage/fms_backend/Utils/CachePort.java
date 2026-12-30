@@ -16,6 +16,7 @@ import java.util.Optional;
  * nonce 去重（第二道闸）与票据登记共用；
  * {@link #set}：覆盖写入 + TTL（黑名单/pending secret）；
  * {@link #get} / {@link #delete}：按 key 读/删（key 不存在恒 Optional.empty / 静默成功）；
+ * {@link #consume}：原子读取并删除，多个并发调用至多一个取得原值，供一次性票据与刷新令牌轮换；
  * {@link #increment}：原子自增并返回自增后值；每次调用刷新 TTL（TOTP 连续失败计数
  * 滚动窗口语义，fail 时续期，成功时由调用方删除）；
  * {@link #incrementFixedWindow}：原子自增并返回自增后值；首次写入设 TTL，后续自增
@@ -46,6 +47,15 @@ public interface CachePort {
 
     /** 按 key 读取；不存在返回 Optional.empty（过期条目视为不存在） */
     Optional<String> get(String key);
+
+    /**
+     * 原子读取并删除 key，多个并发调用至多一个返回原值，其余调用返回空。
+     * 供一次性登录票据、找回密码票据和 refresh 轮换使用，避免先读后删的并发重放窗口。
+     *
+     * @param key 缓冲键
+     * @return 删除前仍有效的值，不存在或已过期返回空
+     */
+    Optional<String> consume(String key);
 
     /** 删除 key（不存在静默成功） */
     void delete(String key);

@@ -22,6 +22,7 @@ import net.castimage.fms_backend.Service.impl.AuthServiceImpl;
 import net.castimage.fms_backend.Service.impl.OrgServiceImpl;
 import net.castimage.fms_backend.Utils.InMemoryCachePort;
 import net.castimage.fms_backend.Utils.JwtRole;
+import net.castimage.fms_backend.Utils.MailService;
 import net.castimage.fms_backend.Utils.PasswordUtils;
 import net.castimage.fms_backend.Utils.RequestContext;
 import net.castimage.fms_backend.Utils.WeakPasswordFilter;
@@ -30,6 +31,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.time.LocalDateTime;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -46,6 +48,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import org.mockito.ArgumentCaptor;
 
 /**
  * 弱密码接入集成测试，/6.3，Mockito mock Mapper/闸口，构造 Filter 实例注入 Service，
@@ -65,6 +68,7 @@ class WeakPasswordIntegrationTest {
     private final DepartmentMapper departmentMapper = mock(DepartmentMapper.class);
     private final PermissionMapper permissionMapper = mock(PermissionMapper.class);
     private final ModuleMapper moduleMapper = mock(ModuleMapper.class);
+    private final MailService mailService = mock(MailService.class);
 
     @AfterEach
     void clearContext() {
@@ -73,10 +77,8 @@ class WeakPasswordIntegrationTest {
 
     private AuthServiceImpl newAuthService(FmsProperties props, WeakPasswordFilter filter) {
         props.getJwt().setPrivateKeyPath("src/test/resources/jwt-test-private.txt");
-        // 会话态经 CachePort 收敛，构造器第 6 参，邮件服务第 7 参 mock（props 默认 mail.enabled=false，
-        // recovery 流程不会触碰 sender，仅构造签名占位）
         return new AuthServiceImpl(userMapper, roleMapper, authFunctionMapper, props, filter,
-                new InMemoryCachePort(), mock(net.castimage.fms_backend.Utils.MailService.class));
+                new InMemoryCachePort(), mailService);
     }
 
     private OrgServiceImpl newOrgService(FmsProperties props, WeakPasswordFilter filter) {
@@ -160,11 +162,12 @@ class WeakPasswordIntegrationTest {
     void recoveryResetWeakRejected() {
         AuthServiceImpl authService = newAuthService(new FmsProperties(), WeakPasswordFilter.create(1024, 0.01));
         when(authFunctionMapper.recoveryLookup(anyString(), anyString())).thenReturn(UID);
-        // 先走 recovery 拿一次性票据，闸口 mock 放行 email 匹配
-        var recovery = authService.recovery(new RecoveryRequest("alice", "alice@x.com"));
-        assertNotNull(recovery.ticket());
+        when(mailService.sendPasswordReset(anyString(), anyString(), anyString(), any())).thenReturn(true);
+        authService.recovery(new RecoveryRequest("alice", "alice@x.com"));
+        String ticket = sentTicket();
+        assertNotNull(ticket);
 
-        RecoveryResetRequest req = new RecoveryResetRequest(recovery.ticket(), "password123");
+        RecoveryResetRequest req = new RecoveryResetRequest(ticket, "password123");
         BadRequestException ex = assertThrows(BadRequestException.class,
                 () -> authService.recoveryReset(req, "1.2.3.4", "UA"));
         assertEquals(FmsBaseException.CODE_BAD_REQUEST, ex.getCode());
@@ -176,11 +179,18 @@ class WeakPasswordIntegrationTest {
     void recoveryResetStrongPasswordPasses() {
         AuthServiceImpl authService = newAuthService(new FmsProperties(), WeakPasswordFilter.create(1024, 0.01));
         when(authFunctionMapper.recoveryLookup(anyString(), anyString())).thenReturn(UID);
-        var recovery = authService.recovery(new RecoveryRequest("alice", "alice@x.com"));
+        when(mailService.sendPasswordReset(anyString(), anyString(), anyString(), any())).thenReturn(true);
+        authService.recovery(new RecoveryRequest("alice", "alice@x.com"));
 
-        RecoveryResetRequest req = new RecoveryResetRequest(recovery.ticket(), STRONG_PASSWORD);
+        RecoveryResetRequest req = new RecoveryResetRequest(sentTicket(), STRONG_PASSWORD);
         authService.recoveryReset(req, "1.2.3.4", "UA"); // 不抛即通过
         verify(authFunctionMapper, times(1)).setPassword(any(), anyString());
+    }
+
+    private String sentTicket() {
+        ArgumentCaptor<String> ticket = ArgumentCaptor.forClass(String.class);
+        verify(mailService).sendPasswordReset(anyString(), anyString(), ticket.capture(), any(LocalDateTime.class));
+        return ticket.getValue();
     }
 
     // 登录成功弱密码标记，mark-on-login 开关

@@ -7,7 +7,6 @@ import net.castimage.fms_backend.Model.dto.LoginResponse;
 import net.castimage.fms_backend.Model.dto.LogoutRequest;
 import net.castimage.fms_backend.Model.dto.RecoveryRequest;
 import net.castimage.fms_backend.Model.dto.RecoveryResetRequest;
-import net.castimage.fms_backend.Model.dto.RecoveryResponse;
 import net.castimage.fms_backend.Model.dto.RefreshRequest;
 import net.castimage.fms_backend.Model.dto.TotpEnableRequest;
 import net.castimage.fms_backend.Model.dto.TotpPasswordRequest;
@@ -97,13 +96,12 @@ public interface AuthService {
 
     /**
      * 密码找回（匿名）：登录名 + 邮箱经 recovery_lookup 闸口校验（加密盲索引）通过后
-     * 一次性重置票据（30min，CachePort）；命中且邮件启用时向请求体邮箱发重置邮件，
-     * 未命中不发但响应一致（防用户名探测与邮箱轰炸）。
+     * 一次性重置票据（30min，CachePort）；命中且邮件实际送达时才登记票据，响应不返回票据，
+     * 未命中、未启用或发送失败均返回同一受理结果。
      *
      * @param req 找回请求
-     * @return 票据响应
      */
-    RecoveryResponse recovery(RecoveryRequest req);
+    void recovery(RecoveryRequest req);
 
     /**
      * 密码重置（匿名）：票据有效则 auth.set_password 写入 BCrypt 新哈希。

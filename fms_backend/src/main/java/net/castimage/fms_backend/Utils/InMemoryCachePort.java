@@ -89,6 +89,19 @@ public class InMemoryCachePort implements CachePort {
     }
 
     @Override
+    public Optional<String> consume(String key) {
+        long now = System.currentTimeMillis();
+        String[] value = new String[1];
+        store.computeIfPresent(key, (k, entry) -> {
+            if (entry.expireAtMillis() > now) {
+                value[0] = entry.value();
+            }
+            return null;
+        });
+        return Optional.ofNullable(value[0]);
+    }
+
+    @Override
     public void delete(String key) {
         store.remove(key); // 不存在静默成功
         slidingWindows.remove(key);
