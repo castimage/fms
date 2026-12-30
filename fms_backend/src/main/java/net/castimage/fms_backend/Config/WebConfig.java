@@ -43,6 +43,16 @@ public class WebConfig implements WebMvcConfigurer {
         PasswordUtils.configure(fmsProperties.getSecurity().getBcryptStrength());
     }
 
+    /** 会话存储只接受内存与 Redis 两种实现，拼写错误必须在启动期失败，禁止静默回落内存。 */
+    @PostConstruct
+    void validateSessionStore() {
+        String store = fmsProperties.getSessionStore();
+        if (store != null && !store.isBlank()
+                && !"in-memory".equals(store) && !"redis".equals(store)) {
+            throw new IllegalStateException("fms.session-store 仅支持 in-memory 或 redis");
+        }
+    }
+
     /**
      * CachePort Redis 实现（fms.session-store=redis 时装配）：多实例共享存储，
      * nonce 防重放/2FA 票据/TOTP pending 与失败计数/令牌黑名单全部收敛于此，

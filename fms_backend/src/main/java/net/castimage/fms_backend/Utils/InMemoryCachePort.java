@@ -7,7 +7,6 @@ import org.springframework.scheduling.annotation.Scheduled;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -200,13 +199,15 @@ public class InMemoryCachePort implements CachePort {
             fixedDelayString = "${fms.cache-cleanup-interval-ms:300000}")
     public void scheduledCleanup() {
         long now = System.currentTimeMillis();
-        int removed = 0;
-        Iterator<Map.Entry<String, Entry>> it = store.entrySet().iterator();
-        while (it.hasNext()) {
-            if (it.next().getValue().expireAtMillis() <= now) {
-                it.remove();
-                removed++;
-            }
+        int[] removed = new int[1];
+        for (String key : List.copyOf(store.keySet())) {
+            store.computeIfPresent(key, (k, entry) -> {
+                if (entry.expireAtMillis() <= now) {
+                    removed[0]++;
+                    return null;
+                }
+                return entry;
+            });
         }
         // 滑动窗口按各自窗口时长裁剪，空窗口直接移除
         for (String key : List.copyOf(slidingWindows.keySet())) {
@@ -218,8 +219,8 @@ public class InMemoryCachePort implements CachePort {
                 return window.timestamps.isEmpty() ? null : window;
             });
         }
-        if (removed > 0) {
-            log.debug("InMemoryCachePort 定时清理过期条目: {}", removed);
+        if (removed[0] > 0) {
+            log.debug("InMemoryCachePort 定时清理过期条目: {}", removed[0]);
         }
     }
 }
