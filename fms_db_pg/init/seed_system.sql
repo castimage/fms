@@ -2,10 +2,16 @@
 
 -- 内容，um.params 系统参数 / sec.app_secrets 应用机密 / rbac 8 角色 + 12 权限 + role_perm / admin 用户，系统管理员
 
--- 设计，系统预置数据为系统运行必需，不含任何演示/测试数据，admin 用户为系统管理员，初始密码使用 CHANGE_ME_ADMIN_PASSWORD 占位，首次登录必须改密
+-- 设计，系统预置数据为系统运行必需，不含任何演示/测试数据，admin 首次创建必须从 FMS_INITIAL_ADMIN_PASSWORD 注入强口令并强制改密
 -- 种子行携带固定 uuid 常量，v7 版本位可读可预期，显式 id 直插即可，种子以超级用户写入绕过 rls 属设计预期
 
 SET ROLE fms_admin;
+\getenv fms_initial_admin_password FMS_INITIAL_ADMIN_PASSWORD
+\if :{?fms_initial_admin_password}
+SELECT set_config('fms.init_admin_password', :'fms_initial_admin_password', false);
+\else
+SELECT set_config('fms.init_admin_password', '', false);
+\endif
 
 -- um.params 系统参数（值统一 jsonb，标量参数直接存 json 标量，对象参数用 {"v": ...} 结构）
 -- pgcrypto.master_key 存于 sec.app_secrets，无任何角色授权，本表仅保留非敏感业务参数
@@ -33,15 +39,8 @@ VALUES
     ('ui.login.background',     '{"v":{"enabled":false,"fit":"cover","blur":6,"darken":0.25,"opacity":1,"desktop":null,"tablet":null,"mobile":null}}'::jsonb, '00000000-0000-7000-0000-000000000001')   -- 登录页背景，默认关闭
 ON CONFLICT (code) DO NOTHING;
 
--- sec.app_secrets 应用机密，密钥移出业务表
-
--- 仅 fms_admin/超级用户可读，值已旋转，生产部署应经 KMS/密钥注入覆盖
--- 密钥仅首写（ON CONFLICT DO NOTHING），重放不覆盖已部署/已旋转的 master_key
-INSERT INTO sec.app_secrets (code, value, updated_by, updated_at)
-VALUES
-    ('pgcrypto.master_key', '{"v":"CHANGE_ME_MASTER_KEY"}'::jsonb,
-     '00000000-0000-7000-0000-000000000001', now())    -- 列加密主密钥，已旋转，仅首写
-ON CONFLICT (code) DO NOTHING;
+-- sec.app_secrets 应用机密由 deploy/init/fms_init.sh 在种子前从容器环境注入，
+-- 本文件不写入主密钥或盲索引密钥占位值，无密钥时无法创建管理员或加密联系方式。
 
 -- rbac 种子，um.roles，8 个业务角色
 -- fms_admin_role 系统管理员全量角色，admin 用户挂接，职责角色
@@ -164,16 +163,33 @@ SELECT '00000000-0000-7000-0000-000000000010', r.id, p.id
  WHERE r.code = 'viewer'
 ON CONFLICT (role_id, perm_id) DO UPDATE SET deleted_at = NULL, updated_at = now();
 
--- admin 用户（系统管理员，初始密码使用 CHANGE_ME_ADMIN_PASSWORD 占位，首次登录必须改密，must_change_pwd=true）
-INSERT INTO um.users
-    (id, login_name, login_name_hash, pass_hash, status, company_id,
-     must_change_pwd, failed_login_count)
-VALUES
-    ('00000000-0000-7000-0000-000000000001', 'admin',
-     encode(hmac('admin', (SELECT value->>'v' FROM sec.app_secrets WHERE code = 'pgcrypto.blind_key'), 'sha256'), 'hex'),
-     crypt('CHANGE_ME_ADMIN_PASSWORD', gen_salt('bf', 10)),  -- 占位口令，首次登录必须改密
-     'ACTIVE', '00000000-0000-7000-0000-000000000010', true, 0)
-ON CONFLICT (login_name) DO NOTHING;
+-- admin 用户，首次创建只接受部署注入的强口令，已存在时不覆盖口令
+DO $$
+DECLARE
+    v_pwd text := coalesce(current_setting('fms.init_admin_password', true), '');
+    v_bkey text;
+BEGIN
+    IF EXISTS (SELECT 1 FROM um.users WHERE login_name = 'admin') THEN
+        RETURN;
+    END IF;
+    IF length(v_pwd) < 12 OR length(v_pwd) > 64 OR v_pwd = 'admin'
+       OR v_pwd LIKE 'CHANGE_ME%' THEN
+        RAISE EXCEPTION 'FMS_INITIAL_ADMIN_PASSWORD 未设置或不符合 12 至 64 字符强口令要求';
+    END IF;
+    v_bkey := (SELECT value->>'v' FROM sec.app_secrets WHERE code = 'pgcrypto.blind_key');
+    IF v_bkey IS NULL OR v_bkey LIKE 'CHANGE_ME%' THEN
+        RAISE EXCEPTION '盲索引密钥未通过外部注入，拒绝创建管理员';
+    END IF;
+    INSERT INTO um.users
+        (id, login_name, login_name_hash, pass_hash, status, company_id,
+         must_change_pwd, failed_login_count)
+    VALUES
+        ('00000000-0000-7000-0000-000000000001', 'admin',
+         encode(hmac('admin', v_bkey, 'sha256'), 'hex'),
+         crypt(v_pwd, gen_salt('bf', 10)),
+         'ACTIVE', '00000000-0000-7000-0000-000000000010', true, 0);
+END $$;
+SELECT set_config('fms.init_admin_password', '', false);
 
 -- admin 用户角色分配（fms_admin_role 全量权限）
 INSERT INTO um.user_role (company_id, user_id, role_id, granted_by, granted_at)

@@ -693,16 +693,6 @@ BEGIN
     RAISE NOTICE 'security_hardening_fix: 银行账户已按新主密钥重加密 % 行', v_cnt;
 END $$;
 
--- 写入旋转后的密钥（幂等，master_key/blind_key 重放时经 DO UPDATE 收敛回本文件声明常量，本段为
--- 密钥权威写入点，master_key/blind_key 重放时收敛回本文件声明常量，防重放覆盖已旋转值；
--- pgcrypto.blind_key（盲索引 hmac 密钥）必须带密钥，纯 digest 可被持库只读者对低熵值离线字典爆破
-INSERT INTO sec.app_secrets (code, value, updated_by, updated_at) VALUES
-    ('pgcrypto.master_key', '{"v":"CHANGE_ME_MASTER_KEY"}'::jsonb,
-     '00000000-0000-7000-0000-000000000001', now()),
-    ('pgcrypto.blind_key', '{"v":"CHANGE_ME_BLIND_KEY"}'::jsonb,
-     '00000000-0000-7000-0000-000000000001', now())
-ON CONFLICT (code) DO UPDATE SET value = EXCLUDED.value, updated_at = now();
-
 -- 敏感参数移出 um.params（密钥收敛，职责角色已由 grants_base 收表权限）
 DELETE FROM um.params WHERE code IN ('pgcrypto.master_key');
 

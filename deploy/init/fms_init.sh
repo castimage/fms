@@ -78,29 +78,31 @@ for f in $INIT_SCRIPTS; do
         *) DBNAME=fms ;;
     esac
 
-    # 列加密主密钥外部注入，仅 seed_system.sql 之前执行一次，
-    # master_key 用于身份证/email/银行账号列加密，必须早于种子数据加密写入，
-    # 仅当现值仍为种子默认值时覆盖，存量库已旋转/已注入密钥则 WHERE 不命中跳过，
-    # 防止覆盖后既有密文全部不可解密，行不存在则 INSERT，seed_system.sql 的
-    # ON CONFLICT DO NOTHING 保留注入值。
-    if [ "$f" = "seed_system.sql" ] && [ -n "${FMS_MASTER_KEY:-}" ]; then
-        MK_ESCAPED=$(printf '%s' "${FMS_MASTER_KEY}" | sed "s/'/''/g")
-        if psql -v ON_ERROR_STOP=1 -U postgres -d fms \
-            -c "INSERT INTO sec.app_secrets (code, value, updated_at) VALUES ('pgcrypto.master_key', jsonb_build_object('v', '${MK_ESCAPED}'), now()) ON CONFLICT (code) DO UPDATE SET value = EXCLUDED.value, updated_at = now() WHERE sec.app_secrets.value->>'v' = 'CHANGE_ME_MASTER_KEY'" \
-            > /tmp/fms_init_mk.log 2>&1; then
-            echo "[fms-init] PASS: pgcrypto.master_key 已注入外部密钥（FMS_MASTER_KEY）"
-        else
-            echo "[fms-init] FAIL: master_key 注入失败（详见 /tmp/fms_init_mk.log）"
+    # 列加密主密钥与盲索引密钥在种子数据前从容器环境注入，禁止使用仓库占位值。
+    # 已存在非占位值时保留存量密钥，避免重放脚本覆盖后既有密文无法解密。
+    if [ "$f" = "seed_system.sql" ]; then
+        if [ "${#FMS_MASTER_KEY}" -lt 32 ] || [ "${#FMS_BLIND_KEY}" -lt 32 ]; then
+            echo "[fms-init] FAIL: FMS_MASTER_KEY 与 FMS_BLIND_KEY 均须至少 32 字符，拒绝使用占位密钥"
             FAIL_COUNT=$((FAIL_COUNT+1))
             ABORT=1
+            break
         fi
-    elif [ "$f" = "seed_system.sql" ]; then
-        if [ "${FMS_ALLOW_DEFAULT_MASTER_KEY:-0}" = "1" ]; then
-            echo "[fms-init] WARN: FMS_MASTER_KEY 为空，显式允许 seed_system.sql 内建占位密钥（仅限联调）"
-        else
-            echo "[fms-init] FAIL: FMS_MASTER_KEY 为空；生产必须注入 64 位随机密钥（联调可显式 FMS_ALLOW_DEFAULT_MASTER_KEY=1）"
-            FAIL_COUNT=$((FAIL_COUNT+1))
-            ABORT=1
+        for pair in "pgcrypto.master_key:${FMS_MASTER_KEY}" "pgcrypto.blind_key:${FMS_BLIND_KEY}"; do
+            secret_code=$(printf '%s' "$pair" | cut -d: -f1)
+            secret_value=$(printf '%s' "$pair" | cut -d: -f2-)
+            secret_escaped=$(printf '%s' "$secret_value" | sed "s/'/''/g")
+            if psql -v ON_ERROR_STOP=1 -U postgres -d fms \
+                -c "INSERT INTO sec.app_secrets (code, value, updated_at) VALUES ('${secret_code}', jsonb_build_object('v', '${secret_escaped}'), now()) ON CONFLICT (code) DO UPDATE SET value = EXCLUDED.value, updated_at = now() WHERE sec.app_secrets.value->>'v' LIKE 'CHANGE_ME%'" \
+                > "/tmp/fms_init_${secret_code}.log" 2>&1; then
+                echo "[fms-init] PASS: ${secret_code} 密钥已对齐容器环境"
+            else
+                echo "[fms-init] FAIL: ${secret_code} 注入失败（详见 /tmp/fms_init_${secret_code}.log）"
+                FAIL_COUNT=$((FAIL_COUNT+1))
+                ABORT=1
+                break
+            fi
+        done
+        if [ "$ABORT" = "1" ]; then
             break
         fi
     fi

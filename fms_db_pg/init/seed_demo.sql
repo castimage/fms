@@ -58,16 +58,38 @@ VALUES ('00000000-0000-7000-0000-000000000021', '00000000-0000-7000-0000-0000000
         2)
 ON CONFLICT (company_id, path) DO NOTHING;
 
--- 操作员、查阅员、审计员、报表员四个演示账号，密码与 admin 初始密码一致
+-- 操作员、查阅员、审计员、报表员四个演示账号，首次创建口令由 FMS_DEMO_PASSWORD 注入
+\getenv fms_demo_password FMS_DEMO_PASSWORD
+\if :{?fms_demo_password}
+SELECT set_config('fms.demo_password', :'fms_demo_password', false);
+\else
+SELECT set_config('fms.demo_password', '', false);
+\endif
+DO $$
+DECLARE
+    v_pwd text := coalesce(current_setting('fms.demo_password', true), '');
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM (VALUES ('operator01'), ('viewer01'), ('auditor01'), ('report01')) AS demo(login_name)
+        WHERE NOT EXISTS (SELECT 1 FROM um.users u WHERE u.login_name = demo.login_name)
+    ) THEN
+        RETURN;
+    END IF;
+    IF length(v_pwd) < 12 OR length(v_pwd) > 64 OR v_pwd = 'admin'
+       OR v_pwd LIKE 'CHANGE_ME%' THEN
+        RAISE EXCEPTION 'FMS_DEMO_PASSWORD 未设置或不符合 12 至 64 字符强口令要求';
+    END IF;
+END $$;
 INSERT INTO um.users
     (login_name, login_name_hash, pass_hash, status, company_id,
      must_change_pwd, failed_login_count)
 SELECT u.login_name,
        encode(hmac(u.login_name, (SELECT value->>'v' FROM sec.app_secrets WHERE code = 'pgcrypto.blind_key'), 'sha256'), 'hex'),
-       crypt(u.pwd, gen_salt('bf', 10)), 'ACTIVE', '00000000-0000-7000-0000-000000000010', false, 0
-  FROM (VALUES ('operator01', 'CHANGE_ME_DEMO_PASSWORD'), ('viewer01', 'CHANGE_ME_DEMO_PASSWORD'),
-               ('auditor01', 'CHANGE_ME_DEMO_PASSWORD'), ('report01', 'CHANGE_ME_DEMO_PASSWORD')) AS u(login_name, pwd)
+       crypt(current_setting('fms.demo_password'), gen_salt('bf', 10)), 'ACTIVE',
+       '00000000-0000-7000-0000-000000000010', false, 0
+  FROM (VALUES ('operator01'), ('viewer01'), ('auditor01'), ('report01')) AS u(login_name)
 ON CONFLICT (login_name) DO NOTHING;
+SELECT set_config('fms.demo_password', '', false);
 
 -- 演示用户联系方式加密写入（pgp_sym_encrypt aes256 + hmac 盲索引）
 DO $$

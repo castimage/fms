@@ -79,8 +79,11 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env 设置 POSTGRES_PASSWORD}
       # init 脚本（fms_init.sh）末尾以该值 ALTER ROLE fms_app 对齐 .env 密码
       FMS_DB_PASSWORD: ${FMS_DB_PASSWORD:?请在 .env 设置 FMS_DB_PASSWORD}
-      # 列加密主密钥外部注入（可选，空 = seed 内建占位值，注入须早于种子数据加密写入）
-      FMS_MASTER_KEY: ${FMS_MASTER_KEY:-}
+      # 列加密主密钥、盲索引密钥与首次管理员口令均由环境注入，缺值初始化失败
+      FMS_MASTER_KEY: ${FMS_MASTER_KEY:?请在 .env 设置 FMS_MASTER_KEY}
+      FMS_BLIND_KEY: ${FMS_BLIND_KEY:?请在 .env 设置 FMS_BLIND_KEY}
+      FMS_INITIAL_ADMIN_PASSWORD: ${FMS_INITIAL_ADMIN_PASSWORD:?请在 .env 设置 FMS_INITIAL_ADMIN_PASSWORD}
+      FMS_DEMO_PASSWORD: ${FMS_DEMO_PASSWORD:-}
     volumes:
       # PG18 官方镜像数据目录为 /var/lib/postgresql/18/docker 子路径，必须挂父目录
       - fms-db-data:/var/lib/postgresql
