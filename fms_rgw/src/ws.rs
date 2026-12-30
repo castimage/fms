@@ -11,7 +11,7 @@ use crate::circuit::CircuitError;
 use crate::headers::{inject_identity, inject_trace, strip_client_fms_headers};
 use crate::proxy::{build_upstream_uri, forward_client_headers, proxy_handler, strip_hop_by_hop_keep};
 use crate::ratelimit::{RateLimitError, RateTier, rate_key};
-use crate::sign::{build_signature_header, compute_body_hash};
+use crate::sign::{build_signature_header_for_query, compute_body_hash};
 use crate::state::AppState;
 use crate::types::{GatewayError, LogUserSlot, error_response, extract_client_ip, trace_id_of};
 use axum::body::Body;
@@ -238,11 +238,16 @@ pub async fn ws_handler(
     inject_identity(&mut headers, &claims.sub, &claims.role);
     inject_trace(&mut headers, &trace_id);
 
+    // 上游query重建，剥离客户端uid与token后注入令牌里的uid，端点身份取自信任头而非该参数，
+    // 此处归一为避免客户端可控值随请求流入上游与访问日志，同时将实际转发到上游的
+    // query摘要纳入签名，避免握手参数在网关到后端一跳被改写。
+    let up_query = trusted_ws_query(client_parts.uri.query(), &claims.sub.to_string());
     let sign_secret = state.cfg.sign.sign_secret.as_bytes();
-    let ws_sign = build_signature_header(
+    let ws_sign = build_signature_header_for_query(
         sign_secret,
         client_parts.method.as_str(),
         client_parts.uri.path(),
+        Some(&up_query),
         &compute_body_hash(&[]),
         &claims.sub.to_string(),
         &claims.role,
@@ -286,9 +291,6 @@ pub async fn ws_handler(
         headers.insert(X_FORWARDED_PROTO, hv);
     }
     forward_client_headers(&mut headers, ip.as_deref(), proto);
-    // 上游query重建，剥离客户端uid与token后注入令牌里的uid，端点身份取自信任头而非该参数，
-    // 此处归一为避免客户端可控值随请求流入上游与访问日志
-    let up_query = trusted_ws_query(client_parts.uri.query(), &claims.sub.to_string());
     let uri = match build_upstream_uri(&target.base_url, client_parts.uri.path(), Some(&up_query)) {
         Ok(u) => u,
         Err(_) => {

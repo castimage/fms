@@ -18,7 +18,8 @@ import java.util.HexFormat;
  * 集成测试基类，全上下文装配（@SpringBootTest MOCK 环境 + MockMvc）+ test profile，连测试机 fms-db 经 SSH 隧道，沙箱角色 fms_app 直连。
  *
  * 签名工具与 fms_rgw sign.rs / GatewaySignatureFilter 协议同构，
- * body_hash=sha256(body) hex，input=method|path|body_hash|t|nonce|uid|role，
+ * query_hash=sha256(raw query) hex（无 query 用空串哈希），body_hash=sha256(body) hex，
+ * input=method|path|query_hash|body_hash|t|nonce|uid|role，
  * sig=hmac-sha256(sign_secret, input) 64 位小写 hex，t 为 epoch 秒。
  *
  * 子类直接 @Autowired MockMvc 与各 Bean，写操作用例须自行保证无副作用，本套件全部为只读/拒绝路径用例，不做数据写入。
@@ -48,7 +49,8 @@ public abstract class IntegrationTestSupport {
     }
 
     /**
-     * 构造 X-FMS-Signature 头值，按网关签名协议对 method|path|bodyHash|t|nonce|uid|role
+     * 构造无查询串的 X-FMS-Signature 头值，按网关签名协议对
+     * method|path|query_hash|bodyHash|t|nonce|uid|role
      * 计算 hmac-sha256（t=当前 epoch 秒、nonce=随机 uuid）。uid/role 传空串即为匿名路径
      * 签名形态，与网关对匿名请求不注入身份的行为一致。
      *
@@ -60,9 +62,27 @@ public abstract class IntegrationTestSupport {
      * @return X-FMS-Signature 头值（t=&nonce=&sig=）
      */
     protected String sign(String method, String path, String bodyHash, String uid, String role) {
+        return sign(method, path, null, bodyHash, uid, role);
+    }
+
+    /**
+     * 构造带原始查询串的 X-FMS-Signature 头值，查询串以 SHA-256 摘要进入签名输入。
+     *
+     * @param method    http 方法，大写
+     * @param path      请求路径，与请求 uri path 完全一致
+     * @param query     原始查询串（不含问号），无查询串传 null
+     * @param bodyHash  sha256(body) hex
+     * @param uid       X-FMS-UserId，匿名传 ""
+     * @param role      X-FMS-Role 短名，匿名传 ""
+     * @return X-FMS-Signature 头值
+     */
+    protected String sign(String method, String path, String query, String bodyHash,
+                          String uid, String role) {
         long t = System.currentTimeMillis() / 1000;
         String nonce = UuidV7.next().toString();
-        String input = method + "|" + path + "|" + bodyHash + "|" + t + "|" + nonce + "|" + uid + "|" + role;
+        String queryHash = sha256Hex((query == null ? "" : query).getBytes(StandardCharsets.UTF_8));
+        String input = method + "|" + path + "|" + queryHash + "|" + bodyHash + "|" + t + "|"
+                + nonce + "|" + uid + "|" + role;
         String sig = hmacSha256Hex(SIGN_SECRET, input);
         return "t=" + t + "&nonce=" + nonce + "&sig=" + sig;
     }

@@ -236,10 +236,11 @@ async fn proxy_chain_injects_identity_and_valid_signature() {
         "签名头应为 t=&nonce=&sig= 格式"
     );
     let body_hash = fms_rgw::sign::compute_body_hash(body.as_bytes());
-    fms_rgw::sign::verify_signature_header(
+    fms_rgw::sign::verify_signature_header_for_query(
         SIGN_SECRET,
         "POST",
         "/api/gl/vouchers",
+        Some("page=2"),
         &body_hash,
         sig_header,
         now_secs(),
@@ -247,6 +248,21 @@ async fn proxy_chain_injects_identity_and_valid_signature() {
         "operator",
     )
     .expect("X-FMS-Signature 应能通过对称校验(身份段 = 注入的 Claims 身份)");
+    assert_eq!(
+        fms_rgw::sign::verify_signature_header_for_query(
+            SIGN_SECRET,
+            "POST",
+            "/api/gl/vouchers",
+            Some("page=3"),
+            &body_hash,
+            sig_header,
+            now_secs(),
+            sub,
+            "operator",
+        ),
+        Err(fms_rgw::sign::SignError::InvalidSignature),
+        "转发后篡改查询串应导致签名校验失败"
+    );
     // 客户端注入的trace id原样透传
     assert_eq!(
         up.header("x-trace-id"),

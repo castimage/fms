@@ -55,12 +55,35 @@ class GatewaySignatureIT extends IntegrationTestSupport {
     }
 
     @Test
+    @DisplayName("查询串参与签名：合法查询串放行，改写查询串 -> 40100")
+    void queryStringParticipatesInSignature() throws Exception {
+        HttpHeaders valid = new HttpHeaders();
+        valid.set("X-FMS-UserId", ADMIN_UID);
+        valid.set("X-FMS-Role", "admin");
+        valid.set("X-FMS-Signature",
+                sign("GET", CONFIG_PATH, "probe=1", EMPTY_BODY_HASH, ADMIN_UID, "admin"));
+        mockMvc.perform(get(CONFIG_PATH + "?probe=1").headers(valid))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(0));
+
+        HttpHeaders tampered = new HttpHeaders();
+        tampered.set("X-FMS-UserId", ADMIN_UID);
+        tampered.set("X-FMS-Role", "admin");
+        tampered.set("X-FMS-Signature",
+                sign("GET", CONFIG_PATH, "probe=1", EMPTY_BODY_HASH, ADMIN_UID, "admin"));
+        mockMvc.perform(get(CONFIG_PATH + "?probe=2").headers(tampered))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value(40100));
+    }
+
+    @Test
     @DisplayName("过期时间戳（t 早于重放窗 400s）-> 40100")
     void staleTimestampRejected() throws Exception {
         // 直接构造 400 秒前的签名，sign 固定取当前时间，此处手拼过期 t
         String t = String.valueOf(System.currentTimeMillis() / 1000 - 400);
         String nonce = UuidV7.next().toString();
-        String input = "GET|" + CONFIG_PATH + "|" + EMPTY_BODY_HASH + "|" + t + "|" + nonce + "|" + ADMIN_UID + "|admin";
+        String input = "GET|" + CONFIG_PATH + "|" + EMPTY_BODY_HASH + "|" + EMPTY_BODY_HASH + "|"
+                + t + "|" + nonce + "|" + ADMIN_UID + "|admin";
         String sig = hmacSha256Hex(SIGN_SECRET, input);
         HttpHeaders h = new HttpHeaders();
         h.set("X-FMS-UserId", ADMIN_UID);

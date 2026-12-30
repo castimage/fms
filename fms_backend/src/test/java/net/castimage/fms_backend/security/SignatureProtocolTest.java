@@ -20,7 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * hmac-sha256 基元对 RFC 4231 已知向量，证明 javax.crypto 用法正确，
  * 空 body 哈希常量 = SHA-256("")（与 fms_rgw compute_body_hash 一致），
  * 反射调用生产类 GatewaySignatureFilter 的私有 computeSignature，验证
- * {@code method|path|body_hash|t|nonce|uid|role} 输入串与 '|'=0x7C 无转义、null 身份段落空串，
+ * {@code method|path|query_hash|body_hash|t|nonce|uid|role} 输入串与 '|'=0x7C 无转义、null 身份段落空串，
  * parseSignature 对 t=&nonce=&sig= 三字段的接受/拒绝行为。
  */
 class SignatureProtocolTest {
@@ -59,20 +59,22 @@ class SignatureProtocolTest {
     void computeSignatureMatchesSpecInputComposition() throws Exception {
         GatewaySignatureFilter filter = new GatewaySignatureFilter(SECRET, 300, 10_000, 1000, false);
         Method compute = GatewaySignatureFilter.class.getDeclaredMethod(
-                "computeSignature", String.class, String.class, String.class,
+                "computeSignature", String.class, String.class, String.class, String.class,
                 long.class, String.class, String.class, String.class);
         compute.setAccessible(true);
 
         String method = "POST";
         String path = "/api/auth/login";
+        String queryHash = EMPTY_BODY_HASH;
         String bodyHash = EMPTY_BODY_HASH;
         long t = 1_700_000_000L;
         String nonce = UuidV7.next().toString();
         String uid = UuidV7.next().toString();
         String role = "operator";
 
-        String actual = (String) compute.invoke(filter, method, path, bodyHash, t, nonce, uid, role);
-        String expectedInput = method + "|" + path + "|" + bodyHash + "|" + t + "|" + nonce + "|" + uid + "|" + role;
+        String actual = (String) compute.invoke(filter, method, path, queryHash, bodyHash, t, nonce, uid, role);
+        String expectedInput = method + "|" + path + "|" + queryHash + "|" + bodyHash + "|"
+                + t + "|" + nonce + "|" + uid + "|" + role;
         assertEquals(hmacSha256Hex(SECRET, expectedInput), actual);
         // 64 位小写 hex
         assertEquals(64, actual.length());
@@ -83,14 +85,15 @@ class SignatureProtocolTest {
     void computeSignatureUsesEmptySegmentsForNullIdentity() throws Exception {
         GatewaySignatureFilter filter = new GatewaySignatureFilter(SECRET, 300, 10_000, 1000, false);
         Method compute = GatewaySignatureFilter.class.getDeclaredMethod(
-                "computeSignature", String.class, String.class, String.class,
+                "computeSignature", String.class, String.class, String.class, String.class,
                 long.class, String.class, String.class, String.class);
         compute.setAccessible(true);
 
-        String actual = (String) compute.invoke(filter, "GET", "/api/x", EMPTY_BODY_HASH,
+        String actual = (String) compute.invoke(filter, "GET", "/api/x", EMPTY_BODY_HASH, EMPTY_BODY_HASH,
                 100L, "n1", null, null);
         // 匿名路径 uid/role 落空串，与网关 sign.rs 行为一致
-        assertEquals(hmacSha256Hex(SECRET, "GET|/api/x|" + EMPTY_BODY_HASH + "|100|n1||"), actual);
+        assertEquals(hmacSha256Hex(SECRET,
+                "GET|/api/x|" + EMPTY_BODY_HASH + "|" + EMPTY_BODY_HASH + "|100|n1||"), actual);
     }
 
     // X-FMS-Signature 头解析

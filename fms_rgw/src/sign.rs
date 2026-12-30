@@ -51,17 +51,26 @@ pub fn compute_body_hash(body: &[u8]) -> String {
     hex::encode(Sha256::digest(body))
 }
 
-/// 重算签名，input = method|path|`body_hash`|t|nonce|uid|role，身份头纳入hmac输入
-/// 一跳内换头即签名不匹配，匿名/api-key请求uid/role传空串。
+/// 计算查询串摘要，query为原始查询串（不含问号），空或缺失统一按空串处理。
+/// 摘要固定为64位小写hex，使查询参数顺序、编码和内容都受签名保护，同时避免原始
+/// 查询串中的分隔符影响签名输入字段边界。
+pub fn compute_query_hash(query: Option<&str>) -> String {
+    compute_body_hash(query.unwrap_or("").as_bytes())
+}
+
+/// 重算签名，input = method|path|`query_hash`|`body_hash`|t|nonce|uid|role，
+/// 身份头与查询串均纳入hmac输入，一跳内换头或改写查询串即签名不匹配，
+/// 匿名/api-key请求uid/role传空串。无查询串时调用本函数，等价于空查询摘要。
 /// 这是`X-FMS-Signature`协议的核心原语，网关`mw_sign`用它生成签名、后端
 /// `GatewaySignatureFilter`与`verify_signature_header`用它重算比对，两端必须逐字一致。
 /// hmac-sha256密钥即`sign_secret`，与jwt密钥相互独立，'|'，0x7C作字段分隔符，
-/// 输入中不含该字符，method/path/hex/t的十进制/uuid均无 '|'，故无需转义。
+/// 输入中不含该字符，method/path/摘要hex/t的十进制/uuid均无 '|'，故无需转义。
 ///
-/// 字段含义，method为大写http方法，path为原始请求路径(含`/api`前缀，query不参与)，
-/// `body_hash`为`compute_body_hash`输出，t为发起方unix秒，nonce为本次请求唯一随机串
-/// 防重放，uuid v7文本，uid/role为网关注入的身份头值，auth层验签后注入，
-/// 参与hmac输入后，网关到后端一跳内被替换身份头即验签失败，杜绝身份劫持/提权。
+/// 字段含义，method为大写http方法，path为原始请求路径(含`/api`前缀)，
+/// `query_hash`为`compute_query_hash`输出，`body_hash`为`compute_body_hash`输出，
+/// t为发起方unix秒，nonce为本次请求唯一随机串防重放，uuid v7文本，
+/// uid/role为网关注入的身份头值，auth层验签后注入，参与hmac输入后，
+/// 网关到后端一跳内被替换身份头即验签失败，杜绝身份劫持/提权。
 ///
 /// 结果恒为64位小写hex，hmac-sha256输出32字节，相同输入必然产出相同
 /// 签名，确定性，因此时间戳必须随请求携带，由时间窗校验防重放。
@@ -76,7 +85,24 @@ pub fn compute_signature(
     uid: &str,
     role: &str,
 ) -> String {
-    let input = format!("{method}|{path}|{body_hash}|{t}|{nonce}|{uid}|{role}");
+    compute_signature_with_query(secret, method, path, None, body_hash, t, nonce, uid, role)
+}
+
+/// 带原始查询串的签名计算，查询串经`compute_query_hash`后进入第三段。
+#[allow(clippy::too_many_arguments)]
+pub fn compute_signature_with_query(
+    secret: &[u8],
+    method: &str,
+    path: &str,
+    query: Option<&str>,
+    body_hash: &str,
+    t: i64,
+    nonce: &str,
+    uid: &str,
+    role: &str,
+) -> String {
+    let query_hash = compute_query_hash(query);
+    let input = format!("{method}|{path}|{query_hash}|{body_hash}|{t}|{nonce}|{uid}|{role}");
     // KeyInit与Mac均提供new_from_slice，需完全限定消歧
     let mut mac = <HmacSha256 as hmac::digest::KeyInit>::new_from_slice(secret)
         .expect("HMAC 可接受任意长度密钥(算法不变量)");
@@ -93,9 +119,23 @@ pub fn build_signature_header(
     uid: &str,
     role: &str,
 ) -> String {
+    build_signature_header_for_query(secret, method, path, None, body_hash, uid, role)
+}
+
+/// 生成带原始查询串的完整签名头值，查询串不参与头部编码，只以摘要进入hmac输入。
+#[allow(clippy::too_many_arguments)]
+pub fn build_signature_header_for_query(
+    secret: &[u8],
+    method: &str,
+    path: &str,
+    query: Option<&str>,
+    body_hash: &str,
+    uid: &str,
+    role: &str,
+) -> String {
     let t = now_secs();
     let nonce = Uuid::now_v7().to_string();
-    let sig = compute_signature(secret, method, path, body_hash, t, &nonce, uid, role);
+    let sig = compute_signature_with_query(secret, method, path, query, body_hash, t, &nonce, uid, role);
     format!("t={t}&nonce={nonce}&sig={sig}")
 }
 
@@ -121,6 +161,22 @@ pub fn verify_signature_header(
     secret: &[u8],
     method: &str,
     path: &str,
+    body_hash: &str,
+    header_value: &str,
+    now: i64,
+    uid: &str,
+    role: &str,
+) -> Result<(), SignError> {
+    verify_signature_header_for_query(secret, method, path, None, body_hash, header_value, now, uid, role)
+}
+
+/// 校验带原始查询串的签名，其余规则与`verify_signature_header`一致。
+#[allow(clippy::too_many_arguments)]
+pub fn verify_signature_header_for_query(
+    secret: &[u8],
+    method: &str,
+    path: &str,
+    query: Option<&str>,
     body_hash: &str,
     header_value: &str,
     now: i64,
@@ -162,7 +218,7 @@ pub fn verify_signature_header(
     }
 
     // 恒定时间比较，hex定长，XOR累积
-    let expected = compute_signature(secret, method, path, body_hash, t, nonce, uid, role);
+    let expected = compute_signature_with_query(secret, method, path, query, body_hash, t, nonce, uid, role);
     if ct_eq(expected.as_bytes(), sig.as_bytes()) {
         Ok(())
     } else {
@@ -278,6 +334,7 @@ pub async fn mw_sign(
     let body_hash = compute_body_hash(&collected);
     let method = req.method().as_str().to_ascii_uppercase();
     let path = req.uri().path().to_string();
+    let query = req.uri().query().unwrap_or("").to_string();
     // 身份段，取auth已注入的身份头，链序保证auth先执行，匿名/api-key请求为空串
     let uid = req
         .headers()
@@ -291,10 +348,11 @@ pub async fn mw_sign(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let sig_header = build_signature_header(
+    let sig_header = build_signature_header_for_query(
         state.cfg.sign.sign_secret.as_bytes(),
         &method,
         &path,
+        Some(query.as_str()),
         &body_hash,
         &uid,
         &role,
@@ -570,11 +628,12 @@ mod tests {
 
     #[test]
     fn signature_input_format_pinned() {
-        // 契约固定input = method|path|body_hash|t|nonce|uid|role('|' 分隔无转义，
-        // uid/role为网关注入的身份头值，匿名/api-key为空串)
+        // 契约固定 input = method|path|query_hash|body_hash|t|nonce|uid|role，
+        // '|' 分隔无转义，uid/role为网关注入的身份头值，匿名/api-key为空串
         let secret = b"key";
         let method = "POST";
         let path = "/api/gl/vouchers";
+        let query_hash = compute_query_hash(None);
         let body_hash = "6f1e8a2b";
         let t = 1_750_000_000_i64;
         let nonce = "8f3a4b5c-0000-0000-0000-0000000000ab";
@@ -582,11 +641,58 @@ mod tests {
         let role = "operator";
         let sig = compute_signature(secret, method, path, body_hash, t, nonce, uid, role);
         // 用hmac crate对同一输入字符串独立重算，锁定input格式
-        let input = format!("{method}|{path}|{body_hash}|{t}|{nonce}|{uid}|{role}");
+        let input = format!("{method}|{path}|{query_hash}|{body_hash}|{t}|{nonce}|{uid}|{role}");
         let mut mac = <HmacSha256 as hmac::digest::KeyInit>::new_from_slice(secret).unwrap();
         mac.update(input.as_bytes());
         assert_eq!(sig, hex::encode(mac.finalize().into_bytes()));
         assert_eq!(sig.len(), 64, "sig 必须为 64 位小写 hex");
+    }
+
+    #[test]
+    fn query_hash_binds_raw_query_and_rejects_tamper() {
+        let secret = b"sign-secret";
+        let body_hash = compute_body_hash(b"");
+        let t = now_secs() - 10;
+        let nonce = "8f3a4b5c-0000-0000-0000-0000000000ac";
+        let uid = "3f9a2c1d-0000-4000-8000-000000000001";
+        let role = "operator";
+        let query = "page=2&size=20";
+        let sig = compute_signature_with_query(
+            secret, "GET", "/api/gl/vouchers", Some(query), &body_hash, t, nonce, uid, role,
+        );
+        let header = format!("t={t}&nonce={nonce}&sig={sig}");
+
+        assert!(
+            verify_signature_header_for_query(
+                secret,
+                "GET",
+                "/api/gl/vouchers",
+                Some(query),
+                &body_hash,
+                &header,
+                now_secs(),
+                uid,
+                role
+            )
+            .is_ok()
+        );
+        for tampered in [None, Some("page=2"), Some("size=20&page=2")] {
+            assert_eq!(
+                verify_signature_header_for_query(
+                    secret,
+                    "GET",
+                    "/api/gl/vouchers",
+                    tampered,
+                    &body_hash,
+                    &header,
+                    now_secs(),
+                    uid,
+                    role
+                ),
+                Err(SignError::InvalidSignature),
+                "查询串被删除、改写或重排必须导致签名不匹配"
+            );
+        }
     }
 
     #[test]

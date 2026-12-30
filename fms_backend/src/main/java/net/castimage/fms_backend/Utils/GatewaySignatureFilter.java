@@ -46,16 +46,17 @@ import java.security.InvalidKeyException;
  *
  * 与 fms_rgw sign.rs 同构，X-FMS-Signature 协议，
  *
- * body_hash = hex(sha256(body))                          // 空 body = e3b0c442...
- * input     = method|path|body_hash|t|nonce|uid|role     // '|' = 0x7C，无转义
- * sig       = hex(hmac-sha256(sign_secret, input))       // 64 位小写 hex
+ * body_hash  = hex(sha256(body))                          // 空 body = e3b0c442...
+ * query_hash = hex(sha256(raw query))                     // 无 query 同样取空串哈希
+ * input      = method|path|query_hash|body_hash|t|nonce|uid|role // '|' = 0x7C，无转义
+ * sig        = hex(hmac-sha256(sign_secret, input))       // 64 位小写 hex
  *
  * 处理流程，
  *
  * 请求体缓存，CachedBodyHttpServletRequest 贯穿到 Controller，防二次读流，
  * 读取 X-FMS-Signature，缺失则 40100，解析 t=&nonce=&sig= 三字段，非法则 40001，
  * 时间窗，|now - t| > replay-window-secs，300 则 40100，防重放，
- * 重算 hmac（身份头 uid/role 纳入输入），恒定时间比较（MessageDigest.isEqual）失败则 40100，
+ * 重算 hmac（原始查询串摘要与身份头 uid/role 纳入输入），恒定时间比较（MessageDigest.isEqual）失败则 40100，
  * nonce 去重，NonceStore，时间窗与签名之后、采信身份之前命中则 40100（第二道闸），
  * 采信身份，X-FMS-UserId 必须 canonical uuid，X-FMS-Role 必须命中五白名单，否则 40100，api-key 模式携非空 X-api-key 豁免，身份由 ApiKeyFilter order=3 采信，
  * 剥离伪造 X-FMS-* 头，仅保留已采信的 X-FMS-UserId/X-FMS-Role，纵深防御，
@@ -224,12 +225,14 @@ public class GatewaySignatureFilter extends OncePerRequestFilter {
             return;
         }
 
-        // body_hash + hmac 重算，uid/role 取请求头原值，纳入签名输入
+        // 原始查询串摘要、body_hash 与 hmac 重算，uid/role 取请求头原值，纳入签名输入
+        String query = request.getQueryString();
+        String queryHash = sha256Hex(query == null ? new byte[0] : query.getBytes(StandardCharsets.UTF_8));
         String bodyHash = sha256Hex(cached.getBody());
         String uid = request.getHeader("X-FMS-UserId");
         String role = request.getHeader("X-FMS-Role");
         String expected = computeSignature(request.getMethod(), request.getRequestURI(),
-                bodyHash, parsed.t(), parsed.nonce(), uid, role);
+                queryHash, bodyHash, parsed.t(), parsed.nonce(), uid, role);
 
         // 恒定时间比较，防时序侧信道
         if (!MessageDigest.isEqual(expected.getBytes(StandardCharsets.US_ASCII),
@@ -296,10 +299,10 @@ public class GatewaySignatureFilter extends OncePerRequestFilter {
 
     // 签名计算
 
-    /** 按 fms_rgw 精确算法重算签名（method|path|body_hash|t|nonce|uid|role） */
-    private String computeSignature(String method, String path, String bodyHash,
+    /** 按 fms_rgw 精确算法重算签名（method|path|query_hash|body_hash|t|nonce|uid|role） */
+    private String computeSignature(String method, String path, String queryHash, String bodyHash,
                                     long t, String nonce, String uid, String role) {
-        String input = String.join("|", method, path, bodyHash, Long.toString(t), nonce,
+        String input = String.join("|", method, path, queryHash, bodyHash, Long.toString(t), nonce,
                 uid == null ? "" : uid, role == null ? "" : role);
         try {
             Mac mac = Mac.getInstance("HmacSHA256");
