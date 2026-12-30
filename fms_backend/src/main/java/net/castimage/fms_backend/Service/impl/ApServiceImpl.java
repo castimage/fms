@@ -53,14 +53,17 @@ import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
 /**
  * 应付模块业务实现，供应商/发票/付款状态机，与 ar 同构，不可变触发器终审，付款核销
- * 防重双闸，uk_ap_alloc 唯一约束 + version 乐观锁，供应商对账为核对动作（行导入 后
+ * 防重双闸，uk_ap_alloc 唯一约束 + version 乐观锁，核销同时锁付款单与按 id 升序锁全部
+ * 发票，并受数据库累计金额触发器终审，供应商对账为核对动作（行导入 后
  * 候选建议，经人工匹配原子守卫，全部处理完再确认），matched_invoice_id 仅回填不核销，
  * 异常统一 40900。发票/付款单↔凭证联动（voucher_id），开票/付款登记/核销时经
  * VoucherLinkService 尽力生成 DRAFT 凭证（失败 WARN + 单据继续，可经
@@ -497,9 +500,8 @@ public class ApServiceImpl implements ApService {
      *
      * 付款核销入口，一次核销多张发票，事务内顺序执行，防重双闸 + 防并发超分，
      *
-     * FOR UPDATE 锁付款单（selectByIdForUpdate，写事务内），并发核销
-
-     * 同一付款单串行化，status 须 PAID，锁内校验，
+     * FOR UPDATE 锁付款单并按发票 id 升序锁定全部发票（selectByIdForUpdate，写事务内），
+     * 同一付款单或同一发票并发核销串行化，status 须 PAID，锁内校验，
      * 逐张发票预检，status 须 ISSUED/PARTIAL + 累计已核销 + 本次 ≤ total
 
      * （超分则 40900），同时累加本次核销合计，不得超付款单金额，
@@ -533,12 +535,27 @@ public class ApServiceImpl implements ApService {
         if (!"PAID".equals(payment.getStatus())) {
             throw new ConflictException("仅 PAID 状态付款单可核销（当前 " + payment.getStatus() + "）");
         }
+        // 按 id 升序锁定全部发票，既防不同付款单并发突破同一发票总额，也避免多发票加锁死锁
+        List<UUID> invoiceIds = items.stream()
+                .map(PaymentAllocateRequest::invoiceId)
+                .distinct()
+                .sorted()
+                .toList();
+        Map<UUID, ApInvoice> lockedInvoices = new HashMap<>();
+        for (UUID invoiceId : invoiceIds) {
+            ApInvoice invoice = apInvoiceMapper.selectByIdForUpdate(invoiceId);
+            if (invoice == null) {
+                throw new NotFoundException("发票不存在");
+            }
+            lockedInvoices.put(invoiceId, invoice);
+        }
+
         // 发票余额预检 + 本次合计预检
         BigDecimal paymentAmount = money(payment.getAmount());
         BigDecimal totalAllocated = ZERO;
         List<ApInvoice> invoices = new ArrayList<>();
         for (PaymentAllocateRequest item : items) {
-            ApInvoice invoice = requireInvoice(item.invoiceId());
+            ApInvoice invoice = lockedInvoices.get(item.invoiceId());
             if (!ALLOCABLE_INVOICE_STATUSES.contains(invoice.getStatus())) {
                 throw new ConflictException("发票 " + invoice.getInvoiceNo() + " 状态不可核销（当前 "
                         + invoice.getStatus() + "，须 ISSUED/PARTIAL）");
@@ -626,7 +643,11 @@ public class ApServiceImpl implements ApService {
         if (alloc == null) {
             throw new NotFoundException("核销明细不存在");
         }
-        ApInvoice invoice = requireInvoice(alloc.getInvoiceId());
+        // 与核销入口保持相同锁粒度：先锁发票，再判断状态、软删明细并回算余额
+        ApInvoice invoice = apInvoiceMapper.selectByIdForUpdate(alloc.getInvoiceId());
+        if (invoice == null) {
+            throw new NotFoundException("发票不存在");
+        }
         if (!"PARTIAL".equals(invoice.getStatus())) {
             throw new ConflictException("仅 PARTIAL 状态发票可撤销核销（当前 " + invoice.getStatus()
                     + "，PAID 发票撤销被不可变触发器拒绝）");
@@ -659,13 +680,24 @@ public class ApServiceImpl implements ApService {
     @Transactional
     public void reversePayment(UUID id, ReverseReceiptRequest req) {
         RequestContext.requireWriteRole();
-        Payment payment = requirePayment(id);
+        Payment payment = paymentMapper.selectByIdForUpdate(id);
+        if (payment == null) {
+            throw new NotFoundException("付款单不存在");
+        }
         if ("REVERSED".equals(payment.getStatus())) {
             throw new ConflictException("付款单已冲销，禁止重复冲销");
         }
         List<AllocationView> allocations = paymentAllocationMapper.selectByPaymentId(id);
+        Map<UUID, ApInvoice> lockedInvoices = new HashMap<>();
+        for (UUID invoiceId : allocations.stream()
+                .map(AllocationView::invoiceId).distinct().sorted().toList()) {
+            ApInvoice invoice = apInvoiceMapper.selectByIdForUpdate(invoiceId);
+            if (invoice != null) {
+                lockedInvoices.put(invoiceId, invoice);
+            }
+        }
         for (AllocationView view : allocations) {
-            ApInvoice invoice = apInvoiceMapper.selectById(view.invoiceId());
+            ApInvoice invoice = lockedInvoices.get(view.invoiceId());
             if (invoice != null && "PAID".equals(invoice.getStatus())) {
                 throw new ConflictException("发票 " + invoice.getInvoiceNo() + " 已核销完毕（PAID），无法冲销该付款单");
             }
@@ -675,7 +707,7 @@ public class ApServiceImpl implements ApService {
             if (paymentAllocationMapper.softDeleteWithVersion(view.id(), version) == 0) {
                 throw new ConflictException("冲销失败：核销记录版本已变更");
             }
-            ApInvoice invoice = apInvoiceMapper.selectById(view.invoiceId());
+            ApInvoice invoice = lockedInvoices.get(view.invoiceId());
             if (invoice != null) {
                 BigDecimal remaining = money(paymentAllocationMapper.selectPaidSumByInvoice(invoice.getId()));
                 String newStatus = remaining.signum() <= 0 ? "ISSUED" : "PARTIAL";

@@ -16,6 +16,19 @@ import java.util.UUID;
 /** 应收发票 Mapper（ar.invoices）：状态机经 DRAFT 开票 ISSUED、部分核销 PARTIAL、收清 PAID、可作废 VOID，不可变触发器终审；分页/未核销余额/客户维度查询手写 */
 public interface ArInvoiceMapper extends BaseMapper<ArInvoice> {
 
+    /**
+     * 核销入口锁读：SELECT ... FOR UPDATE 锁定发票行，同一发票的核销、撤销与冲销串行化，
+     * 与数据库累计金额触发器共同防止不同收款单并发突破发票总额。
+     */
+    @Select("""
+            SELECT id, company_id, customer_id, invoice_no, invoice_date, due_date, currency,
+                   total, tax, status, voucher_id, version, created_at, updated_at, deleted_at
+              FROM ar.invoices
+             WHERE id = #{id} AND deleted_at IS NULL
+             FOR UPDATE
+            """)
+    ArInvoice selectByIdForUpdate(@Param("id") UUID id);
+
     /** 发票分页列表（join 客户名 + 状态/关键字过滤；排序白名单固定 invoice_date DESC, invoice_no） */
     @Select("""
             SELECT i.id, i.company_id, i.customer_id, c.name AS customer_name,

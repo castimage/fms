@@ -365,6 +365,72 @@ GRANT SELECT (id, company_id, bank_name, account_type, currency, is_active, stat
 -- pgaudit 对象审计标记，cash.bank_accounts 密文账号的 SELECT 入 pgaudit 审计日志，fms_pgaudit_role 为 NOLOGIN 标记角色，不改变业务授权面，GRANT ALL TABLES 已含对职责角色的 SELECT，本授权仅作用于 pgaudit 标记
 GRANT SELECT ON cash.bank_accounts TO fms_pgaudit_role;
 
+-- 核销明细累计金额约束，数据库终审而非只依赖 Java 预检。触发器先锁发票行，
+-- 同一发票的并发核销在此串行化，再按有效明细汇总校验，防止不同收付款单并发超额；
+-- SECURITY DEFINER 避免调用者行级策略只看到部分明细而漏算，动态表名仅取自身触发器所在表。
+CREATE OR REPLACE FUNCTION auth.fn_allocation_cap_guard()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $$
+DECLARE
+    v_invoice_id uuid;
+    v_total      numeric(18,2);
+    v_status     varchar(16);
+    v_company_id uuid;
+    v_used       numeric(18,2);
+BEGIN
+    IF NEW.deleted_at IS NOT NULL THEN
+        RETURN NEW;
+    END IF;
+    -- 调整发票归属时按 id 顺序锁定新旧两张发票，避免反向调整形成死锁
+    IF TG_OP = 'UPDATE' AND OLD.invoice_id IS DISTINCT FROM NEW.invoice_id THEN
+        EXECUTE format(
+            'SELECT id FROM %I.invoices WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE',
+            TG_TABLE_SCHEMA)
+          USING ARRAY[OLD.invoice_id, NEW.invoice_id];
+    END IF;
+    EXECUTE format(
+        'SELECT id, total, status, company_id FROM %I.invoices WHERE id = $1 FOR UPDATE',
+        TG_TABLE_SCHEMA)
+      INTO v_invoice_id, v_total, v_status, v_company_id
+      USING NEW.invoice_id;
+    IF v_invoice_id IS NULL THEN
+        RAISE EXCEPTION USING ERRCODE = '23503',
+            MESSAGE = format('%I.%I 引用的发票不存在：%s', TG_TABLE_SCHEMA, TG_TABLE_NAME, NEW.invoice_id);
+    END IF;
+    IF NEW.company_id <> v_company_id THEN
+        RAISE EXCEPTION USING ERRCODE = '23514',
+            MESSAGE = format('%I.%I 与发票公司不一致，禁止跨公司核销', TG_TABLE_SCHEMA, TG_TABLE_NAME);
+    END IF;
+    IF v_status NOT IN ('ISSUED', 'PARTIAL') THEN
+        RAISE EXCEPTION USING ERRCODE = '23514',
+            MESSAGE = format('发票状态不可核销（当前 %s），禁止写入 %I.%I', v_status, TG_TABLE_SCHEMA, TG_TABLE_NAME);
+    END IF;
+    EXECUTE format(
+        'SELECT COALESCE(SUM(amount), 0) FROM %I.%I WHERE invoice_id = $1 AND deleted_at IS NULL AND id <> $2',
+        TG_TABLE_SCHEMA, TG_TABLE_NAME)
+      INTO v_used
+      USING NEW.invoice_id, NEW.id;
+    IF v_used + NEW.amount > v_total THEN
+        RAISE EXCEPTION USING ERRCODE = '23514',
+            MESSAGE = format('核销累计金额 %.2f 超过发票总额 %.2f（%I.%I）',
+                v_used + NEW.amount, v_total, TG_TABLE_SCHEMA, TG_TABLE_NAME);
+    END IF;
+    RETURN NEW;
+END $$;
+
+DROP TRIGGER IF EXISTS trg_ar_alloc_cap ON ar.receipt_allocations;
+CREATE TRIGGER trg_ar_alloc_cap
+    BEFORE INSERT OR UPDATE ON ar.receipt_allocations
+    FOR EACH ROW EXECUTE FUNCTION auth.fn_allocation_cap_guard();
+
+DROP TRIGGER IF EXISTS trg_ap_alloc_cap ON ap.payment_allocations;
+CREATE TRIGGER trg_ap_alloc_cap
+    BEFORE INSERT OR UPDATE ON ap.payment_allocations
+    FOR EACH ROW EXECUTE FUNCTION auth.fn_allocation_cap_guard();
+
 -- 发票不可变触发器，开票（ISSUED）后发票进入资金/核算闭环，防 operator 直改已开票
 -- 发票的金额/税额/日期/供应商等业务字段，非 status/voucher_id 列一律不可变，对全员生效含 superuser，
 -- 且 PAID/VOID 终态禁改禁删，DELETE 仅限 DRAFT（经 auth.fn_soft_delete 闸口）。

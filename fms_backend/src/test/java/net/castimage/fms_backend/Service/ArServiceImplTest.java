@@ -25,6 +25,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
@@ -38,6 +39,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -111,7 +113,7 @@ class ArServiceImplTest {
         Receipt r = receipt("RECEIVED", "1000.00");
         ArInvoice inv = invoice("ISSUED", "500.00");
         when(receiptMapper.selectByIdForUpdate(RECEIPT_ID)).thenReturn(r);
-        when(arInvoiceMapper.selectById(INVOICE_ID)).thenReturn(inv);
+        when(arInvoiceMapper.selectByIdForUpdate(INVOICE_ID)).thenReturn(inv);
         when(receiptAllocationMapper.selectByReceiptId(RECEIPT_ID)).thenReturn(List.of());
         when(receiptAllocationMapper.selectAllocatedSumByInvoice(INVOICE_ID)).thenReturn(BigDecimal.ZERO);
         when(receiptAllocationMapper.selectAllocatedSumByReceipt(RECEIPT_ID)).thenReturn(BigDecimal.ZERO);
@@ -130,7 +132,7 @@ class ArServiceImplTest {
         Receipt r = receipt("ALLOCATED", "1000.00");
         ArInvoice inv = invoice("ISSUED", "500.00");
         when(receiptMapper.selectByIdForUpdate(RECEIPT_ID)).thenReturn(r);
-        when(arInvoiceMapper.selectById(INVOICE_ID)).thenReturn(inv);
+        when(arInvoiceMapper.selectByIdForUpdate(INVOICE_ID)).thenReturn(inv);
         assertThrows(ConflictException.class, () -> service.allocate(RECEIPT_ID, req("100.00")));
     }
 
@@ -139,7 +141,7 @@ class ArServiceImplTest {
         Receipt r = receipt("RECEIVED", "1000.00");
         ArInvoice inv = invoice("PAID", "500.00");
         when(receiptMapper.selectByIdForUpdate(RECEIPT_ID)).thenReturn(r);
-        when(arInvoiceMapper.selectById(INVOICE_ID)).thenReturn(inv);
+        when(arInvoiceMapper.selectByIdForUpdate(INVOICE_ID)).thenReturn(inv);
         assertThrows(ConflictException.class, () -> service.allocate(RECEIPT_ID, req("100.00")));
     }
 
@@ -237,5 +239,18 @@ class ArServiceImplTest {
         when(receiptAllocationMapper.updateWithVersion(any(), eq(0), any())).thenReturn(0);
 
         assertThrows(ConflictException.class, () -> service.allocate(RECEIPT_ID, req("50.00")));
+    }
+
+    /** 核销必须先锁收款单和发票，再读取累计金额，避免不同收款单并发突破发票总额 */
+    @Test
+    void allocateLocksReceiptAndInvoiceBeforeReadingBalance() {
+        stubBaseline();
+
+        service.allocate(RECEIPT_ID, req("100.00"));
+
+        InOrder order = inOrder(receiptMapper, arInvoiceMapper, receiptAllocationMapper);
+        order.verify(receiptMapper).selectByIdForUpdate(RECEIPT_ID);
+        order.verify(arInvoiceMapper).selectByIdForUpdate(INVOICE_ID);
+        order.verify(receiptAllocationMapper).selectAllocatedSumByInvoice(INVOICE_ID);
     }
 }

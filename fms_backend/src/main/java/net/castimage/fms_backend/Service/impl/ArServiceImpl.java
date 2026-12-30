@@ -44,14 +44,17 @@ import org.springframework.transaction.annotation.Transactional;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.LocalDateTime;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
 /**
  * 应收模块业务实现，发票状态机（经 DRAFT 开票 ISSUED、部分核销 PARTIAL、收清 PAID、可作废 VOID）Java 预检 + 不可变
  * 触发器终审，核销防重双闸，uk_ar_alloc 唯一约束 + version 乐观锁，B 类 updateWithVersion，
+ * 核销同时锁收款单与发票并受数据库累计金额触发器终审，防不同收款单并发突破发票余额，
  * 收款登记防重，uk_ar_receipt_dedup 业务键部分唯一索引 + Java 预检，同键重复登记 40900，
  * 核销同对同金额重复请求 40900，防金额双计+ 收款单剩余可核销额预检，防循环累加超分，
  * 账龄窗口函数 sql 直查 rpt.ar_aging，异常统一 40900。发票/收款单↔凭证联动（voucher_id），
@@ -474,9 +477,9 @@ public class ArServiceImpl implements ArService {
      *
      * 核销入口（收款单对发票），事务内顺序执行，防重双闸 + 防并发超分 + 请求级幂等，
      *
-     * FOR UPDATE 锁收款单（selectByIdForUpdate，写事务内），并发核销
+     * FOR UPDATE 依次锁收款单与发票（selectByIdForUpdate，写事务内），并发核销
 
-     * 同一收款单串行化，status 须 RECEIVED，锁内校验，防超分，
+     * 同一收款单或同一发票串行化，status 须 RECEIVED，锁内校验，防超分，
      * 发票须 ISSUED/PARTIAL，同对已有有效核销行且请求金额与累计金额相同
 
      * 则 40900 防重复核销，同一请求重复提交不产生第二次生效，
@@ -513,8 +516,11 @@ public class ArServiceImpl implements ArService {
         if (!"RECEIVED".equals(receipt.getStatus())) {
             throw new ConflictException("仅 RECEIVED 状态收款单可核销（当前 " + receipt.getStatus() + "）");
         }
-        // 发票状态与余额预检
-        ArInvoice invoice = requireInvoice(req.invoiceId());
+        // 锁发票后再读累计已核销，不同收款单并发核销同一发票时在此串行化
+        ArInvoice invoice = arInvoiceMapper.selectByIdForUpdate(req.invoiceId());
+        if (invoice == null) {
+            throw new NotFoundException("发票不存在");
+        }
         if (!ALLOCABLE_INVOICE_STATUSES.contains(invoice.getStatus())) {
             throw new ConflictException("发票状态不可核销（当前 " + invoice.getStatus() + "，须 ISSUED/PARTIAL）");
         }
@@ -624,7 +630,11 @@ public class ArServiceImpl implements ArService {
         if (alloc == null) {
             throw new NotFoundException("核销明细不存在");
         }
-        ArInvoice invoice = requireInvoice(alloc.getInvoiceId());
+        // 与核销入口保持相同锁粒度：先锁发票，再判断状态、软删明细并回算余额
+        ArInvoice invoice = arInvoiceMapper.selectByIdForUpdate(alloc.getInvoiceId());
+        if (invoice == null) {
+            throw new NotFoundException("发票不存在");
+        }
         if (!"PARTIAL".equals(invoice.getStatus())) {
             throw new ConflictException("仅 PARTIAL 状态发票可撤销核销（当前 " + invoice.getStatus()
                     + "，PAID 发票撤销被不可变触发器拒绝）");
@@ -661,13 +671,24 @@ public class ArServiceImpl implements ArService {
     @Transactional
     public void reverseReceipt(UUID id, ReverseReceiptRequest req) {
         RequestContext.requireWriteRole();
-        Receipt receipt = requireReceipt(id);
+        Receipt receipt = receiptMapper.selectByIdForUpdate(id);
+        if (receipt == null) {
+            throw new NotFoundException("收款单不存在");
+        }
         if ("REVERSED".equals(receipt.getStatus())) {
             throw new ConflictException("收款单已冲销，禁止重复冲销");
         }
         List<AllocationView> allocations = receiptAllocationMapper.selectByReceiptId(id);
+        Map<UUID, ArInvoice> lockedInvoices = new HashMap<>();
+        for (UUID invoiceId : allocations.stream()
+                .map(AllocationView::invoiceId).distinct().sorted().toList()) {
+            ArInvoice invoice = arInvoiceMapper.selectByIdForUpdate(invoiceId);
+            if (invoice != null) {
+                lockedInvoices.put(invoiceId, invoice);
+            }
+        }
         for (AllocationView view : allocations) {
-            ArInvoice invoice = arInvoiceMapper.selectById(view.invoiceId());
+            ArInvoice invoice = lockedInvoices.get(view.invoiceId());
             if (invoice != null && "PAID".equals(invoice.getStatus())) {
                 // 预检，发票已结清，冲销会使发票余额回涨，不可变触发器终审拒绝，Java 先拦
                 throw new ConflictException("发票 " + invoice.getInvoiceNo() + " 已核销完毕（PAID），无法冲销该收款单");
@@ -680,7 +701,7 @@ public class ArServiceImpl implements ArService {
             if (receiptAllocationMapper.softDeleteWithVersion(view.id(), version) == 0) {
                 throw new ConflictException("冲销失败：核销记录版本已变更");
             }
-            ArInvoice invoice = arInvoiceMapper.selectById(view.invoiceId());
+            ArInvoice invoice = lockedInvoices.get(view.invoiceId());
             if (invoice != null) {
                 BigDecimal remaining = money(receiptAllocationMapper.selectAllocatedSumByInvoice(invoice.getId()));
                 String newStatus = remaining.signum() <= 0 ? "ISSUED" : "PARTIAL";

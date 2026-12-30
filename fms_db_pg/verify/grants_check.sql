@@ -584,11 +584,39 @@ EXCEPTION WHEN OTHERS THEN
     INSERT INTO grant_check_results VALUES ('日志读取范围', false);
 END $$;
 
+-- 核销累计金额约束：两张核销明细表都必须挂启用中的限额触发器，不能只靠 Java 预检
+DO $$
+DECLARE v_ok boolean := true; v_cnt int;
+BEGIN
+    SELECT count(*) INTO v_cnt
+      FROM pg_trigger t
+      JOIN pg_class c ON c.oid = t.tgrelid
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE NOT t.tgisinternal
+       AND t.tgenabled = 'O'
+       AND ((n.nspname = 'ar' AND c.relname = 'receipt_allocations' AND t.tgname = 'trg_ar_alloc_cap')
+         OR (n.nspname = 'ap' AND c.relname = 'payment_allocations' AND t.tgname = 'trg_ap_alloc_cap'))
+       AND pg_get_triggerdef(t.oid) ILIKE '%auth.fn_allocation_cap_guard()%';
+    IF v_cnt <> 2 THEN
+        v_ok := false;
+        RAISE NOTICE 'WARN: 核销累计金额触发器缺失或未启用';
+    END IF;
+    IF v_ok THEN
+        RAISE NOTICE 'PASS: 核销累计金额约束（ar/ap 两表均挂启用触发器）';
+    ELSE
+        RAISE NOTICE 'FAIL: 核销累计金额约束';
+    END IF;
+    INSERT INTO grant_check_results VALUES ('核销累计金额约束', v_ok);
+EXCEPTION WHEN OTHERS THEN
+    RAISE NOTICE 'FAIL: 核销累计金额约束（异常：%）', SQLERRM;
+    INSERT INTO grant_check_results VALUES ('核销累计金额约束', false);
+END $$;
+
 -- 汇总
 -- 条数守卫，结果表行数须等于断言总数，少于总数即说明有断言整条丢失
 -- 该类丢失只表现为计数变小，看的人无从察觉，故一并报出并以 FAIL 措辞提示
 DO $$
-DECLARE v_ok int; v_fail int; v_expect int := 17;
+DECLARE v_ok int; v_fail int; v_expect int := 18;
 BEGIN
     SELECT count(*) FILTER (WHERE ok), count(*) FILTER (WHERE NOT ok)
       INTO v_ok, v_fail FROM grant_check_results;

@@ -18,6 +18,19 @@ import java.util.UUID;
 /** 应付发票 Mapper（ap.invoices）：状态机与 ar 同构，不可变触发器终审；分页/未核销余额/对账候选匹配手写 */
 public interface ApInvoiceMapper extends BaseMapper<ApInvoice> {
 
+    /**
+     * 核销入口锁读：SELECT ... FOR UPDATE 锁定发票行，多张发票按 id 升序加锁避免死锁，
+     * 与数据库累计金额触发器共同防止不同付款单并发突破发票总额。
+     */
+    @Select("""
+            SELECT id, company_id, supplier_id, invoice_no, invoice_date, due_date, currency,
+                   total, tax, status, voucher_id, version, created_at, updated_at, deleted_at
+              FROM ap.invoices
+             WHERE id = #{id} AND deleted_at IS NULL
+             FOR UPDATE
+            """)
+    ApInvoice selectByIdForUpdate(@Param("id") UUID id);
+
     /** 发票分页列表（join 供应商名；supplierId/status/keyword 过滤；排序白名单固定） */
     @Select("""
             SELECT i.id, i.company_id, i.supplier_id, s.name AS supplier_name,
