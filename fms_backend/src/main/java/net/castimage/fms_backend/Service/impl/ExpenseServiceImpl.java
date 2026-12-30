@@ -22,7 +22,6 @@ import net.castimage.fms_backend.Model.dto.ReimbursementRequest;
 import net.castimage.fms_backend.Model.entity.Reimbursement;
 import net.castimage.fms_backend.Model.entity.ReimbursementLine;
 import net.castimage.fms_backend.Model.entity.WfDefinition;
-import net.castimage.fms_backend.Model.entity.WfInstance;
 import net.castimage.fms_backend.Model.vo.DocumentView;
 import net.castimage.fms_backend.Model.vo.ReimbursementDetailView;
 import net.castimage.fms_backend.Model.vo.ReimbursementLineView;
@@ -179,14 +178,19 @@ public class ExpenseServiceImpl implements ExpenseService {
         if (money(req.amount()).compareTo(sum) != 0) {
             throw new ConflictException("报销总额与明细合计不一致：头 " + money(req.amount()) + "，行合计 " + sum);
         }
-        // 软删旧明细 + 全量重插（行号按序 1..n 重排），头字段补丁更新；公司/申请人不可变更
+        // 驳回单先经受控状态迁移退回草稿，再改明细与业务字段，公司和申请人保持不变
+        if ("REJECTED".equals(r.getStatus())) {
+            if (reimbursementMapper.update(null, new LambdaUpdateWrapper<Reimbursement>()
+                    .eq(Reimbursement::getId, id)
+                    .eq(Reimbursement::getStatus, "REJECTED")
+                    .set(Reimbursement::getStatus, "DRAFT")) == 0) {
+                throw new ConflictException("退回草稿失败：状态已变更或不可见");
+            }
+        }
         softDeleteLines(id);
         insertLines(id, r.getCompanyId(), lines);
         Reimbursement patch = new Reimbursement();
         patch.setId(id);
-        if ("REJECTED".equals(r.getStatus())) {
-            patch.setStatus("DRAFT"); // 驳回退回，更新即退回草稿，允许再次提交（触发器放行 REJECTED 转 DRAFT）
-        }
         patch.setTitle(req.title().trim());
         patch.setAmount(sum);
         patch.setCurrency(trimCurrency(req.currency()));
@@ -207,6 +211,14 @@ public class ExpenseServiceImpl implements ExpenseService {
         // DRAFT/REJECTED 均可删除（驳回退回单可视同草稿撤销；软删不改状态列，触发器不拦截）
         if (!"DRAFT".equals(r.getStatus()) && !"REJECTED".equals(r.getStatus())) {
             throw new ConflictException("仅 DRAFT/REJECTED 状态报销单可删除（当前 " + r.getStatus() + "）");
+        }
+        if ("REJECTED".equals(r.getStatus())) {
+            if (reimbursementMapper.update(null, new LambdaUpdateWrapper<Reimbursement>()
+                    .eq(Reimbursement::getId, id)
+                    .eq(Reimbursement::getStatus, "REJECTED")
+                    .set(Reimbursement::getStatus, "DRAFT")) == 0) {
+                throw new ConflictException("报销单删除失败：状态已变更");
+            }
         }
         softDeleteLines(id);
         // 软删统一经 auth.fn_soft_delete 闸口（SECURITY DEFINER，RLS 新行可见性检查豁免）
@@ -280,8 +292,7 @@ public class ExpenseServiceImpl implements ExpenseService {
         if (reimbursementMapper.updateById(patch) == 0) {
             throw new ConflictException("审批失败：状态已变更或不可见");
         }
-        // 同步 wf 实例状态 RUNNING 转 APPROVED（记录型；实例不可见/已终态 0 行仅 WARN）
-        syncWfStatus(id, "APPROVED");
+        // wf实例终态由数据库状态机在同一次更新内同步
         // 审批通过不生成凭证，费用入账在付款后由显式生成凭证动作触发，
         // 审批期不占位，凭证回填与状态过账同步完成，两者时机一致
         return buildDetail(id);
@@ -302,8 +313,6 @@ public class ExpenseServiceImpl implements ExpenseService {
         if (reimbursementMapper.updateById(patch) == 0) {
             throw new ConflictException("驳回失败：状态已变更或不可见");
         }
-        // 同步 wf 实例状态 RUNNING 转 REJECTED（记录型；实例不可见/已终态 0 行仅 WARN）
-        syncWfStatus(id, "REJECTED");
         return buildDetail(id);
     }
 
@@ -425,25 +434,6 @@ public class ExpenseServiceImpl implements ExpenseService {
             log.warn("报销单 {} wf 实例 {} 回填失败（wf_instance_id 留空）", id, instanceId);
         }
         log.info("报销单 {} 挂接 wf 实例 {} 完成", id, instanceId);
-    }
-
-    /**
-     * 同步 wf 实例状态（记录型同步，同事务）：报销审批/驳回后置实例 RUNNING 转
-     * APPROVED/REJECTED（wf.instances RLS 更新策略放行 RUNNING 转终态）；实例不可见/
-     * 已非 RUNNING 0 行仅 WARN——wf 任务仍可沿自身审批流独立推进，互不阻塞。
-     */
-    private void syncWfStatus(UUID id, String status) {
-        Reimbursement r = reimbursementMapper.selectById(id);
-        if (r == null || r.getWfInstanceId() == null) {
-            return;                              // 未挂接（定义缺失/发起失败）无需同步
-        }
-        WfInstance patch = new WfInstance();
-        patch.setId(r.getWfInstanceId());
-        patch.setStatus(status);
-        if (wfInstanceMapper.updateById(patch) == 0) {
-            log.warn("报销单 {} 同步 wf 实例 {} 状态 {} 未生效（实例不可见或已非 RUNNING）",
-                    id, r.getWfInstanceId(), status);
-        }
     }
 
     // 私有方法

@@ -56,4 +56,7 @@ public class BudgetAdjustment {
     /** 幂等键（服务层对 planId+amount+reason 规范化 SHA-256；uk_adjustment_idem 部分唯一索引防重复提交） */
     private String idemKey;
 
+    /** 创建人（草稿归属与审批职责分离依据） */
+    private UUID createdBy;
+
 }

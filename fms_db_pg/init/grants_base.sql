@@ -30,7 +30,9 @@ GRANT SELECT ON expense.reimbursements, expense.reimbursement_lines TO fms_viewe
 GRANT SELECT, INSERT, UPDATE ON budget.budget_plans, budget.budget_adjustments TO fms_operator;
 GRANT SELECT ON budget.budget_plans, budget.budget_adjustments TO fms_viewer, fms_auditor, fms_report;
 
-GRANT SELECT, INSERT, UPDATE ON wf.definitions, wf.instances, wf.tasks, wf.task_events TO fms_operator;
+GRANT SELECT, INSERT, UPDATE ON wf.definitions TO fms_operator;
+-- 实例、任务与事件仅允许只读直查，写入统一经SECURITY DEFINER引擎函数，避免绕过节点状态机
+GRANT SELECT ON wf.instances, wf.tasks, wf.task_events TO fms_operator;
 GRANT SELECT ON wf.definitions, wf.instances, wf.tasks, wf.task_events TO fms_viewer, fms_auditor, fms_report;
 
 -- docs.documents 表级授权已收敛于 init/docs_base.sql 内联，与 schema USAGE 同理，
@@ -106,11 +108,11 @@ GRANT EXECUTE ON FUNCTION cash.fn_auto_reconcile(uuid) TO fms_operator;
 -- fa，折旧计提（含 require_permission 闸口）
 GRANT EXECUTE ON FUNCTION fa.fn_run_depreciation(uuid, text) TO fms_operator;
 
--- wf，任务领取/办结（fn_claim_task/fn_complete_task 含 assignee/权限校验）
-GRANT EXECUTE ON FUNCTION wf.fn_claim_task(uuid, uuid)     TO fms_operator;
-GRANT EXECUTE ON FUNCTION wf.claim_task(uuid)              TO fms_operator;
-GRANT EXECUTE ON FUNCTION wf.fn_complete_task(uuid, uuid, text, text) TO fms_operator;
-GRANT EXECUTE ON FUNCTION wf.complete_task(uuid, text, text)           TO fms_operator;
+-- wf仅暴露会话包装入口，外部处理人重载仅供定义者函数内部调用
+REVOKE EXECUTE ON FUNCTION wf.fn_claim_task(uuid, uuid) FROM PUBLIC, fms_operator;
+REVOKE EXECUTE ON FUNCTION wf.fn_complete_task(uuid, uuid, text, text) FROM PUBLIC, fms_operator;
+GRANT EXECUTE ON FUNCTION wf.claim_task(uuid) TO fms_operator;
+GRANT EXECUTE ON FUNCTION wf.complete_task(uuid, text, text) TO fms_operator;
 
 -- 参数/密钥最小授权，um.params 职责角色一律不授（init/um_org_base.sql 已 REVOKE，此处总闸兜底重申），sec.app_secrets 不向任何角色授权（仅 fms_admin/超级用户）
 REVOKE ALL ON um.params FROM fms_operator, fms_viewer, fms_auditor, fms_report, fms_app;

@@ -239,7 +239,7 @@ BEGIN
         v_actions := CASE m.identifier
             WHEN 'gl.voucher'          THEN ARRAY['view','create','update','delete','approve','post','reverse','reject']
             WHEN 'gl.period'           THEN ARRAY['view','close','reopen','fx_adjustment']
-            WHEN 'expense.reimbursement' THEN ARRAY['view','create','update','delete','submit','approve','pay']
+            WHEN 'expense.reimbursement' THEN ARRAY['view','create','update','delete','submit','approve','pay','post','reverse']
             WHEN 'cash.reconcile'      THEN ARRAY['view','execute']
             WHEN 'budget.plan'         THEN ARRAY['view','create','update','delete','approve']
             WHEN 'budget.adjustment'   THEN ARRAY['view','create','approve']
@@ -526,18 +526,48 @@ GRANT EXECUTE ON FUNCTION auth.require_permission(text) TO fms_app, fms_operator
 SET ROLE fms_admin;
 
 -- operator 业务角色补授 WF 权限点（fms_admin_role 已有全量，此处仅补职责角色）
+-- 审批与驳回仅授予approver
+DELETE FROM um.role_perm rp
+ USING um.roles r, um.permissions p
+ WHERE rp.role_id = r.id
+   AND rp.perm_id = p.id
+   AND r.code IN ('accountant','cashier')
+   AND p.identifier IN ('wf.instance.approve','wf.instance.reject');
 
 INSERT INTO um.role_perm (company_id, role_id, perm_id, granted_by, granted_at)
 SELECT '00000000-0000-7000-0000-000000000010', r.id, p.id,
        (SELECT id FROM um.users WHERE login_name = 'admin' AND deleted_at IS NULL), now()
   FROM um.roles r
   JOIN um.permissions p
-    ON p.identifier IN ('wf.instance.view','wf.instance.create',
-                        'wf.instance.approve','wf.instance.reject',
-                        'wf.definition.view')
+    ON (p.identifier IN ('wf.instance.view','wf.instance.create','wf.definition.view')
+        OR (r.code = 'approver' AND p.identifier IN ('wf.instance.approve','wf.instance.reject')))
  WHERE r.code IN ('accountant','approver','cashier')
    AND p.deleted_at IS NULL AND p.is_enabled
 ON CONFLICT (role_id, perm_id) DO UPDATE SET deleted_at = NULL, updated_at = now();
+
+-- 报销与预算按职责分离授权，会计编制、审批人审核、出纳付款及过账冲销
+INSERT INTO um.role_perm (company_id, role_id, perm_id, granted_by, granted_at)
+SELECT '00000000-0000-7000-0000-000000000010', r.id, p.id,
+       (SELECT id FROM um.users WHERE login_name = 'admin' AND deleted_at IS NULL), now()
+  FROM um.roles r
+  JOIN um.permissions p
+    ON (r.code = 'accountant' AND p.identifier IN (
+            'expense.reimbursement.view','expense.reimbursement.create',
+            'expense.reimbursement.update','expense.reimbursement.delete',
+            'expense.reimbursement.submit','budget.plan.view','budget.plan.create',
+            'budget.plan.update','budget.plan.delete','budget.adjustment.view',
+            'budget.adjustment.create'))
+    OR (r.code = 'approver' AND p.identifier IN (
+            'expense.reimbursement.view','expense.reimbursement.approve',
+            'budget.plan.view','budget.plan.approve',
+            'budget.adjustment.view','budget.adjustment.approve'))
+    OR (r.code = 'cashier' AND p.identifier IN (
+            'expense.reimbursement.view','expense.reimbursement.pay',
+            'expense.reimbursement.post','expense.reimbursement.reverse',
+            'budget.plan.view','budget.adjustment.view'))
+ WHERE r.code IN ('accountant','approver','cashier')
+   AND p.deleted_at IS NULL AND p.is_enabled
+ ON CONFLICT (role_id, perm_id) DO UPDATE SET deleted_at = NULL, updated_at = now();
 
 -- 闸口收敛（sql 侧纵深防御）
 

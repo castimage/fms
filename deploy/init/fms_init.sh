@@ -14,7 +14,7 @@
 # 仅 FMS_LOAD_DEMO=1 时加载，生产默认跳过，避免固定演示账号/API Key 进入生产库。
 
 # 显式顺序数组，白名单
-INIT_SCRIPTS="bootstrap_base.sql um_org_base.sql audit_base.sql gl_base.sql gl_core_functions.sql auth_org_functions.sql ar_ap_cash_base.sql fa_expense_budget_wf_base.sql rpt_log_base.sql queues_cron.sql seed_system.sql notify_base.sql grants_base.sql um_perm.sql fill_missing.sql seed_demo.sql um_params_functions.sql um_param_meta.sql auth_api_key_validate.sql backup_codes_persist.sql dashboard_alerts.sql rpt_ap_aging.sql docs_base.sql um_login_log_query.sql gl_voucher_reject.sql um_user_preferences.sql log_access_batch.sql role_fms_public.sql notify_broadcast.sql gl_fx_rates.sql gl_voucher_link.sql"
+INIT_SCRIPTS="bootstrap_base.sql um_org_base.sql audit_base.sql gl_base.sql gl_core_functions.sql auth_org_functions.sql ar_ap_cash_base.sql fa_expense_budget_wf_base.sql rpt_log_base.sql queues_cron.sql seed_system.sql notify_base.sql grants_base.sql um_perm.sql fill_missing.sql seed_demo.sql um_params_functions.sql um_param_meta.sql auth_api_key_validate.sql backup_codes_persist.sql dashboard_alerts.sql rpt_ap_aging.sql docs_base.sql um_login_log_query.sql gl_voucher_reject.sql um_user_preferences.sql log_access_batch.sql role_fms_public.sql notify_broadcast.sql gl_fx_rates.sql gl_voucher_link.sql approval_guard.sql"
 
 OK_COUNT=0
 FAIL_COUNT=0

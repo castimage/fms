@@ -255,6 +255,7 @@ public class BudgetServiceImpl implements BudgetService {
         ad.setReason(reason);
         ad.setIdemKey(idemKey);
         ad.setStatus("DRAFT");
+        ad.setCreatedBy(RequestContext.requireUserId());
         try {
             adjustmentMapper.insert(ad);
         } catch (DuplicateKeyException e) {

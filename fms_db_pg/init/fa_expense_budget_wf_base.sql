@@ -271,11 +271,11 @@ CREATE POLICY wf_definitions_select ON wf.definitions FOR SELECT
     USING (auth.can_access_org(company_id) AND deleted_at IS NULL);
 DROP POLICY IF EXISTS wf_definitions_insert ON wf.definitions;
 CREATE POLICY wf_definitions_insert ON wf.definitions FOR INSERT
-    WITH CHECK (auth.can_access_org(company_id));
+    WITH CHECK (auth.can_access_org(company_id) AND auth.is_admin());
 DROP POLICY IF EXISTS wf_definitions_update ON wf.definitions;
 CREATE POLICY wf_definitions_update ON wf.definitions FOR UPDATE
-    USING (auth.can_access_org(company_id) AND deleted_at IS NULL)
-    WITH CHECK (auth.can_access_org(company_id) AND deleted_at IS NULL);
+    USING (auth.can_access_org(company_id) AND deleted_at IS NULL AND auth.is_admin())
+    WITH CHECK (auth.can_access_org(company_id) AND deleted_at IS NULL AND auth.is_admin());
 
 ALTER TABLE wf.instances ENABLE ROW LEVEL SECURITY;
 ALTER TABLE wf.instances FORCE ROW LEVEL SECURITY;
@@ -292,11 +292,12 @@ CREATE POLICY wf_instances_select ON wf.instances FOR SELECT
                               AND auth.is_self(t.assignee_id))));
 DROP POLICY IF EXISTS wf_instances_insert ON wf.instances;
 CREATE POLICY wf_instances_insert ON wf.instances FOR INSERT
-    WITH CHECK (auth.can_access_org(company_id));
+    WITH CHECK (current_user = 'fms_admin' AND auth.can_access_org(company_id));
 DROP POLICY IF EXISTS wf_instances_update ON wf.instances;
 CREATE POLICY wf_instances_update ON wf.instances FOR UPDATE
-    USING (auth.can_access_org(company_id) AND status = 'RUNNING' AND deleted_at IS NULL)
-    WITH CHECK (auth.can_access_org(company_id)
+    USING (current_user = 'fms_admin' AND auth.can_access_org(company_id)
+           AND status = 'RUNNING' AND deleted_at IS NULL)
+    WITH CHECK (current_user = 'fms_admin' AND auth.can_access_org(company_id)
                 AND status IN ('RUNNING','APPROVED','REJECTED','CANCELED'));
 
 ALTER TABLE wf.tasks ENABLE ROW LEVEL SECURITY;
@@ -307,11 +308,12 @@ CREATE POLICY wf_tasks_select ON wf.tasks FOR SELECT
            OR auth.can_access_org(company_id));
 DROP POLICY IF EXISTS wf_tasks_insert ON wf.tasks;
 CREATE POLICY wf_tasks_insert ON wf.tasks FOR INSERT
-    WITH CHECK (auth.can_access_org(company_id));
+    WITH CHECK (current_user = 'fms_admin' AND auth.can_access_org(company_id));
 DROP POLICY IF EXISTS wf_tasks_update ON wf.tasks;
 CREATE POLICY wf_tasks_update ON wf.tasks FOR UPDATE
-    USING (auth.can_access_org(company_id) AND status IN ('PENDING','CLAIMED') AND deleted_at IS NULL)
-    WITH CHECK (auth.can_access_org(company_id)
+    USING (current_user = 'fms_admin' AND auth.can_access_org(company_id)
+           AND status IN ('PENDING','CLAIMED') AND deleted_at IS NULL)
+    WITH CHECK (current_user = 'fms_admin' AND auth.can_access_org(company_id)
                 AND status IN ('PENDING','CLAIMED','APPROVED','REJECTED',
                                'TRANSFERRED','TIMEOUT'));
 
@@ -322,7 +324,7 @@ CREATE POLICY wf_task_events_select ON wf.task_events FOR SELECT
     USING (auth.can_access_org(company_id));
 DROP POLICY IF EXISTS wf_task_events_insert ON wf.task_events;
 CREATE POLICY wf_task_events_insert ON wf.task_events FOR INSERT
-    WITH CHECK (auth.can_access_org(company_id));
+    WITH CHECK (current_user = 'fms_admin' AND auth.can_access_org(company_id));
 
 -- fa 模块 rls
 ALTER TABLE fa.assets ENABLE ROW LEVEL SECURITY;
@@ -591,6 +593,12 @@ BEGIN
     IF p_assignee_id IS NULL THEN
         RETURN false;
     END IF;
+    -- 任务归属以会话身份为准，外部入参须与当前用户一致，维护会话除外
+    IF session_user NOT IN ('fms_admin', 'postgres')
+       AND auth.current_uid() IS DISTINCT FROM p_assignee_id THEN
+        RAISE EXCEPTION '任务领取人必须为当前会话用户'
+            USING ERRCODE = '42501';
+    END IF;
     WITH locked AS (
         SELECT id FROM wf.tasks
          WHERE id = p_task_id
@@ -641,9 +649,9 @@ DROP FUNCTION IF EXISTS wf.fn_auto_activate_next(uuid);
 -- wf.fn_activate_node(p_instance_id, p_node) 依节点 strategy 与 handlers 展开处理人并生成任务集。
 -- APPROVE 含 strategy（approve/countersign/orsign）与 handlers 数组
 -- （source 为 applicant/role/user 可混合），缺失 handlers 视为空集。单审 approve 生成
--- 1 条任务，角色源取该公司下最早授权的 ACTIVE 成员，集合空按公司首个 ACTIVE 用户再
--- 发起人兜底；会签 countersign 与或签 orsign 展开全部处理人各 1 条任务，applicant 即
--- 发起人，角色成员按 company_id 过滤且 ACTIVE，同一用户重复命中只派一票，
+-- 1条任务，角色源取该公司下最早授权且非发起人的ACTIVE成员，集合空再取公司内非发起人
+-- 的ACTIVE用户；会签countersign与或签orsign展开全部处理人各1条任务，仅显式applicant
+-- 来源允许发起人本人，角色成员按company_id过滤且ACTIVE，同一用户重复命中只派一票，
 -- 集合为空则 RAISE P0001。任务到期时限读 um.params wf.task.due.days，缺省 3 天。
 CREATE OR REPLACE FUNCTION wf.fn_activate_node(p_instance_id uuid, p_node jsonb)
 RETURNS int
@@ -663,6 +671,7 @@ DECLARE
     v_due_days   int := 3;
     v_param      jsonb;
     v_cnt        int := 0;
+    v_allow_self boolean := false;
 BEGIN
     SELECT * INTO v_inst FROM wf.instances
      WHERE id = p_instance_id AND deleted_at IS NULL;
@@ -692,6 +701,10 @@ BEGIN
     ELSE
         v_handlers := '[]'::jsonb;
     END IF;
+    -- 仅显式配置applicant处理人的节点允许发起人本人处理，其余来源不得隐式自派
+    SELECT EXISTS (SELECT 1 FROM jsonb_array_elements(v_handlers) h
+                    WHERE h.value->>'source' = 'applicant')
+      INTO v_allow_self;
 
     IF v_strategy = 'approve' THEN
         FOR v_item IN
@@ -705,7 +718,8 @@ BEGIN
                 IF EXISTS (SELECT 1 FROM um.users u
                             WHERE u.id = (v_item->>'userId')::uuid
                               AND u.company_id = v_inst.company_id
-                              AND u.status = 'ACTIVE' AND u.deleted_at IS NULL) THEN
+                              AND u.status = 'ACTIVE' AND u.deleted_at IS NULL
+                              AND (u.id <> v_inst.initiator_id OR v_allow_self)) THEN
                     v_assignee := (v_item->>'userId')::uuid;
                     EXIT;
                 END IF;
@@ -718,6 +732,7 @@ BEGIN
                    AND u.company_id = v_inst.company_id
                    AND u.status = 'ACTIVE'
                    AND r.deleted_at IS NULL AND ur.deleted_at IS NULL AND u.deleted_at IS NULL
+                   AND (u.id <> v_inst.initiator_id OR v_allow_self)
                  ORDER BY ur.created_at
                  LIMIT 1;
                 IF v_assignee IS NOT NULL THEN
@@ -729,11 +744,13 @@ BEGIN
             SELECT id INTO v_assignee FROM um.users
              WHERE company_id = v_inst.company_id
                AND status = 'ACTIVE' AND deleted_at IS NULL
+               AND (id <> v_inst.initiator_id OR v_allow_self)
              ORDER BY created_at
              LIMIT 1;
         END IF;
         IF v_assignee IS NULL THEN
-            v_assignee := v_inst.initiator_id;
+            RAISE EXCEPTION '流程节点 % 无可用处理人（发起人不得隐式自审）', p_node->>'node_code'
+                USING ERRCODE = 'P0001';
         END IF;
         INSERT INTO wf.tasks (company_id, instance_id, node_code, assignee_id, task_type,
                               status, due_at, version)
@@ -754,7 +771,8 @@ BEGIN
             IF EXISTS (SELECT 1 FROM um.users u
                         WHERE u.id = (v_item->>'userId')::uuid
                           AND u.company_id = v_inst.company_id
-                          AND u.status = 'ACTIVE' AND u.deleted_at IS NULL)
+                          AND u.status = 'ACTIVE' AND u.deleted_at IS NULL
+                          AND (u.id <> v_inst.initiator_id OR v_allow_self))
                AND array_position(v_assignees, (v_item->>'userId')::uuid) IS NULL THEN
                 v_assignees := array_append(v_assignees, (v_item->>'userId')::uuid);
             END IF;
@@ -766,7 +784,8 @@ BEGIN
              WHERE lower(r.code) = lower(v_item->>'code')
                AND u.company_id = v_inst.company_id
                AND u.status = 'ACTIVE'
-               AND r.deleted_at IS NULL AND ur.deleted_at IS NULL AND u.deleted_at IS NULL;
+               AND r.deleted_at IS NULL AND ur.deleted_at IS NULL AND u.deleted_at IS NULL
+               AND (ur.user_id <> v_inst.initiator_id OR v_allow_self);
             IF v_uids IS NOT NULL THEN
                 FOREACH v_member IN ARRAY v_uids LOOP
                     IF array_position(v_assignees, v_member) IS NULL THEN
@@ -949,6 +968,12 @@ BEGIN
         RAISE EXCEPTION '非法办结动作：%（仅 APPROVE/REJECT/TRANSFER）', p_action
             USING ERRCODE = 'P0001';
     END IF;
+    -- 办结人取会话身份，外部重载参数须与当前用户一致；维护会话保留批处理能力
+    IF session_user NOT IN ('fms_admin', 'postgres')
+       AND auth.current_uid() IS DISTINCT FROM p_assignee_id THEN
+        RAISE EXCEPTION '任务办结人必须为当前会话用户'
+            USING ERRCODE = '42501';
+    END IF;
     -- 权限闸口，审批/拒绝须持对应权限点（维护会话 postgres/cron 与 fms_admin 经 require_permission 直通）
     IF p_action IN ('APPROVE','TRANSFER') THEN
         PERFORM auth.require_permission('wf.instance.approve');
@@ -967,6 +992,21 @@ BEGIN
     END IF;
     IF v_task.assignee_id <> p_assignee_id THEN
         RAISE EXCEPTION '任务 % 不属于当前用户（%），无权办结', p_task_id, p_assignee_id
+            USING ERRCODE = '42501';
+    END IF;
+    -- 非显式applicant节点禁止发起人本人通过或驳回，确保审批职责分离
+    IF p_action IN ('APPROVE','REJECT')
+       AND v_task.assignee_id = (SELECT initiator_id FROM wf.instances WHERE id = v_task.instance_id)
+       AND NOT EXISTS (
+           SELECT 1
+             FROM wf.instances i
+             JOIN wf.definitions d ON d.id = i.definition_id
+             CROSS JOIN LATERAL jsonb_array_elements(d.node_json) n(value)
+             CROSS JOIN LATERAL jsonb_array_elements(COALESCE(n.value->'handlers','[]'::jsonb)) h(value)
+            WHERE i.id = v_task.instance_id
+              AND n.value->>'node_code' = v_task.node_code
+              AND h.value->>'source' = 'applicant') THEN
+        RAISE EXCEPTION '审批职责分离：发起人不得办结非 applicant 节点的任务'
             USING ERRCODE = '42501';
     END IF;
 
@@ -1011,6 +1051,25 @@ BEGIN
             v_new_assignee := NULL;              -- remark 非 uuid 文本，仅记事件不转办
         END;
         IF v_new_assignee IS NOT NULL THEN
+            IF NOT EXISTS (SELECT 1 FROM um.users u
+                            WHERE u.id = v_new_assignee
+                              AND u.company_id = v_task.company_id
+                              AND u.status = 'ACTIVE' AND u.deleted_at IS NULL) THEN
+                RAISE EXCEPTION '转办目标不存在、已停用或不属于本公司' USING ERRCODE = 'P0001';
+            END IF;
+            IF v_new_assignee = (SELECT initiator_id FROM wf.instances WHERE id = v_task.instance_id)
+               AND NOT EXISTS (
+                   SELECT 1
+                     FROM wf.instances i
+                     JOIN wf.definitions d ON d.id = i.definition_id
+                     CROSS JOIN LATERAL jsonb_array_elements(d.node_json) n(value)
+                     CROSS JOIN LATERAL jsonb_array_elements(COALESCE(n.value->'handlers','[]'::jsonb)) h(value)
+                    WHERE i.id = v_task.instance_id
+                      AND n.value->>'node_code' = v_task.node_code
+                      AND h.value->>'source' = 'applicant') THEN
+                RAISE EXCEPTION '审批职责分离：不得将非 applicant 节点转办给发起人'
+                    USING ERRCODE = '42501';
+            END IF;
             INSERT INTO wf.tasks (company_id, instance_id, node_code, assignee_id,
                                   task_type, status, due_at, version, remark)
             VALUES (v_task.company_id, v_task.instance_id, v_task.node_code,
@@ -1595,6 +1654,12 @@ BEGIN
        OR p_initiator_id IS NULL THEN
         RAISE EXCEPTION '发起流程参数缺失（公司/定义/业务单号/发起人必填）'
             USING ERRCODE = 'P0001';
+    END IF;
+    PERFORM auth.require_permission('wf.instance.create');
+    IF session_user NOT IN ('fms_admin', 'postgres')
+       AND auth.current_uid() IS DISTINCT FROM p_initiator_id THEN
+        RAISE EXCEPTION '流程发起人必须为当前会话用户'
+            USING ERRCODE = '42501';
     END IF;
     SELECT * INTO v_def FROM wf.definitions
      WHERE id = p_definition_id
