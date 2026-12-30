@@ -233,14 +233,15 @@ public class AuthServiceImpl implements AuthService {
             if (!TotpUtils.verify(secret, req.code(),
                     fmsProperties.getMfa().getTotpWindow())) {
                 if (!consumeBackupCode(ticket.userId(), req.code())) {
-                    totpFailRecord(ticket.userId());
                     recordLogin(ticket.userId(), null, false, "bad_backup_code", ip, userAgent);
                     throw new UnauthorizedException("验证码错误");
                 }
                 usedBackupCode = true;
             }
-            totpFailReset(ticket.userId()); // 验证通过，重置失败计数，key 删除
-            cachePort.delete(ticketKey(req.ticket())); // 票据一次性消费，原 mfaTickets.remove，语义一致且跨实例原子
+            if (cachePort.consume(ticketKey(req.ticket())).isEmpty()) {
+                throw new UnauthorizedException("票据无效或已过期，请重新登录");
+            }
+            totpFailReset(ticket.userId());
             // 注入目标用户 guc，匿名会话，SET ROLE fms_operator、无 fms.user_id 下
             // users_select rls 仅 is_self 可见，selectById 恒空集则 40100，与 refresh
             // 流程同口径注入后自读放行，2fa 验证通过即代表本人，票据已绑 userId
@@ -300,12 +301,11 @@ public class AuthServiceImpl implements AuthService {
             if ("DISABLED".equals(user.getStatus())) {
                 throw new UnauthorizedException("账户已禁用，请联系管理员");
             }
+            if (!cachePort.setIfAbsent(blacklistKey(req.refreshToken()), "1",
+                    claims.remainingTtl())) {
+                throw new TokenExpiredException("refresh token 已失效，请重新登录");
+            }
             LoginResponse response = issueLogin(user);
-
-            // 刷新后旧 refresh 立即失效，旋转语义，会话态经 CachePort 收敛，多实例共享，
-            // 值占位 "1"，ttl 与令牌对齐自动过期
-            cachePort.set(blacklistKey(req.refreshToken()), "1",
-                    fmsProperties.getJwt().getRefreshTtl());
             return response;
         } finally {
             authFunctionMapper.resetRole();
@@ -333,11 +333,11 @@ public class AuthServiceImpl implements AuthService {
         // 会话态经 CachePort 收敛，多实例共享，值占位 "1"，ttl 与对应令牌 ttl 对齐，自动过期
         if (req.accessToken() != null && !req.accessToken().isBlank()) {
             cachePort.set(blacklistKey(req.accessToken()), "1",
-                    fmsProperties.getJwt().getAccessTtl());
+                    tokenRemainingTtl(req.accessToken(), fmsProperties.getJwt().getAccessTtl()));
         }
         if (req.refreshToken() != null && !req.refreshToken().isBlank()) {
             cachePort.set(blacklistKey(req.refreshToken()), "1",
-                    fmsProperties.getJwt().getRefreshTtl());
+                    tokenRemainingTtl(req.refreshToken(), fmsProperties.getJwt().getRefreshTtl()));
         }
         log.info("登出完成（令牌入 CachePort 黑名单，TTL 内失效，多实例共享）");
     }
@@ -397,10 +397,13 @@ public class AuthServiceImpl implements AuthService {
         if (!TotpUtils.verify(pending.get(), req.code(), fmsProperties.getMfa().getTotpWindow())) {
             throw new BadRequestException("验证码错误");
         }
+        Optional<String> consumed = cachePort.consume(pendingKey(userId));
+        if (consumed.isEmpty() || !consumed.get().equals(pending.get())) {
+            throw new BadRequestException("TOTP 密钥已过期，请重新 setup");
+        }
 
         // auth.set_mfa（pgp_sym_encrypt 落 mfa_secret_enc，列级不可直写）
-        authFunctionMapper.setMfa(userId, pending.get(), true);
-        cachePort.delete(pendingKey(userId)); // 启用成功即消费，原 pendingSecrets.remove，跨实例原子
+        authFunctionMapper.setMfa(userId, consumed.get(), true);
         log.info("用户 {} 已启用 2FA", userId);
     }
 
@@ -570,11 +573,11 @@ public class AuthServiceImpl implements AuthService {
         // 会话态经 CachePort 收敛，多实例共享，值占位 "1"，ttl 与对应令牌 ttl 对齐
         if (req.accessToken() != null && !req.accessToken().isBlank()) {
             cachePort.set(blacklistKey(req.accessToken()), "1",
-                    fmsProperties.getJwt().getAccessTtl());
+                    tokenRemainingTtl(req.accessToken(), fmsProperties.getJwt().getAccessTtl()));
         }
         if (req.refreshToken() != null && !req.refreshToken().isBlank()) {
             cachePort.set(blacklistKey(req.refreshToken()), "1",
-                    fmsProperties.getJwt().getRefreshTtl());
+                    tokenRemainingTtl(req.refreshToken(), fmsProperties.getJwt().getRefreshTtl()));
         }
     }
 
@@ -644,7 +647,7 @@ public class AuthServiceImpl implements AuthService {
             throw new TokenExpiredException("refresh token 已过期");
         }
         try {
-            return new JwtClaims(UUID.fromString(fields.getString("sub")));
+            return new JwtClaims(UUID.fromString(fields.getString("sub")), exp);
         } catch (RuntimeException e) {
             throw new UnauthorizedException("令牌载荷非法");
         }
@@ -821,22 +824,10 @@ public class AuthServiceImpl implements AuthService {
     // totp 失败计数（会话态经 CachePort 收敛，多实例共享，滑动窗口语义，fail 时
     // increment 刷新 ttl，滚动窗口，ttl 过期自动归零），
 
-    /** 窗口内是否仍可尝试，当前失败计数 < totpMaxFails，无记录视为 0，值损坏按 0 放行一次 */
+    /** 验证前原子占用一次尝试，计数超过上限即拒绝，并发请求无法同时穿过检查与记账。 */
     private boolean totpFailTryAcquire(UUID userId) {
-        long fails = cachePort.get(totpFailKey(userId))
-                .map(v -> {
-                    try {
-                        return Long.parseLong(v);
-                    } catch (NumberFormatException e) {
-                        return 0L;
-                    }
-                }).orElse(0L);
-        return fails < totpMaxFails;
-    }
-
-    /** 记录一次失败，原子自增 + 刷新 ttl，滑动窗口滚动 */
-    private void totpFailRecord(UUID userId) {
-        cachePort.increment(totpFailKey(userId), Duration.ofMillis(totpFailWindowMillis));
+        long attempts = cachePort.increment(totpFailKey(userId), Duration.ofMillis(totpFailWindowMillis));
+        return attempts <= totpMaxFails;
     }
 
     /** 验证通过清零，key 删除 */
@@ -851,7 +842,23 @@ public class AuthServiceImpl implements AuthService {
     }
 
     /** refresh 验签结果 */
-    private record JwtClaims(UUID userId) {
+    private record JwtClaims(UUID userId, long expireAtSeconds) {
+        private Duration remainingTtl() {
+            return Duration.ofSeconds(Math.max(1L, expireAtSeconds - Instant.now().getEpochSecond()));
+        }
+    }
+
+    private Duration tokenRemainingTtl(String token, Duration fallback) {
+        try {
+            JSONObject fields = JSON.parseObject(JwtRsa.verify(token, fmsProperties.getJwt().getPrivateKeyPath()));
+            Long exp = fields.getLong("exp");
+            if (exp != null) {
+                return Duration.ofSeconds(Math.max(1L, exp - Instant.now().getEpochSecond()));
+            }
+        } catch (RuntimeException e) {
+            log.debug("黑名单令牌剩余有效期解析失败，按配置上限处理");
+        }
+        return fallback;
     }
 
     /** auth.verify_login 闸口解析结果，status=NOT_FOUND 时 userId 为 null */
