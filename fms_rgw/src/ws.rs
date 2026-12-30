@@ -144,12 +144,18 @@ pub async fn ws_handler(
                 .map(String::from)
         });
     // 登出黑名单，已注销token拒绝建立ws(与mw_auth同语义，验签前检查)
-    if let Some(tok) = token.as_deref()
-        .and_then(|t| t.strip_prefix("Bearer "))
-        && state.deny.is_revoked(tok).await
-    {
-        warn!(trace_id = %trace_id, "WS 认证失败：token 已注销(登出黑名单)");
-        return error_response(GatewayError::TokenExpired, &trace_id);
+    if let Some(tok) = token.as_deref().and_then(|t| t.strip_prefix("Bearer ")) {
+        match state.deny.is_revoked(tok).await {
+            Ok(true) => {
+                warn!(trace_id = %trace_id, "WS 认证失败：token 已注销(登出黑名单)");
+                return error_response(GatewayError::TokenExpired, &trace_id);
+            }
+            Err(e) => {
+                warn!(trace_id = %trace_id, "WS 撤销查询失败，拒绝认证: {e}");
+                return error_response(GatewayError::RevocationUnavailable, &trace_id);
+            }
+            Ok(false) => {}
+        }
     }
     let auth_cfg = &state.cfg.auth;
     let claims = match verify_access_jwt(

@@ -265,6 +265,21 @@ pub async fn mw_auth(
             )
             && state.cfg.auth.allowed_roles.iter().any(|r| r == &claims.role)
         {
+            if let Some(token) = hdr.strip_prefix("Bearer ")
+                && !token.is_empty()
+            {
+                match state.deny.is_revoked(token).await {
+                    Ok(true) => {
+                        tracing::warn!(trace_id = %trace_id, path = %req.uri().path(), "匿名路径携带已注销令牌");
+                        return error_response(GatewayError::TokenExpired, &trace_id);
+                    }
+                    Err(e) => {
+                        tracing::error!(trace_id = %trace_id, path = %req.uri().path(), "匿名路径撤销查询失败: {e}");
+                        return error_response(GatewayError::RevocationUnavailable, &trace_id);
+                    }
+                    Ok(false) => {}
+                }
+            }
             strip_client_fms_headers(req.headers_mut());
             inject_identity(req.headers_mut(), &claims.sub, &claims.role);
             tracing::debug!(
@@ -309,10 +324,18 @@ pub async fn mw_auth(
         .as_deref()
         .and_then(|h| h.strip_prefix("Bearer "))
         .filter(|t| !t.is_empty())
-        && state.deny.is_revoked(token).await
     {
-        tracing::warn!(trace_id = %trace_id, path = %req.uri().path(), "认证失败：token 已注销(登出黑名单)");
-        return error_response(GatewayError::TokenExpired, &trace_id);
+        match state.deny.is_revoked(token).await {
+            Ok(true) => {
+                tracing::warn!(trace_id = %trace_id, path = %req.uri().path(), "认证失败：token 已注销(登出黑名单)");
+                return error_response(GatewayError::TokenExpired, &trace_id);
+            }
+            Err(e) => {
+                tracing::error!(trace_id = %trace_id, path = %req.uri().path(), "撤销查询失败，拒绝认证: {e}");
+                return error_response(GatewayError::RevocationUnavailable, &trace_id);
+            }
+            Ok(false) => {}
+        }
     }
 
     let claims = match verify_access_jwt(
@@ -448,7 +471,10 @@ pub async fn mw_auth(
         if path == "/api/auth/logout" {
             // 登出，无条件注销，幂等，请求本身放行
             for (tok, exp) in pending {
-                state.deny.revoke(&tok, exp).await;
+                if let Err(e) = state.deny.revoke(&tok, exp).await {
+                    tracing::error!(trace_id = %trace_id, "登出撤销写入失败，拒绝确认退出: {e}");
+                    return error_response(GatewayError::RevocationUnavailable, &trace_id);
+                }
                 tracing::info!(trace_id = %trace_id, "登出：token 已入网关黑名单(TTL={exp}s)");
             }
             return next.run(req).await;
@@ -458,7 +484,10 @@ pub async fn mw_auth(
         let resp = next.run(req).await;
         if resp.status().is_success() {
             for (tok, exp) in pending {
-                state.deny.revoke(&tok, exp).await;
+                if let Err(e) = state.deny.revoke(&tok, exp).await {
+                    tracing::error!(trace_id = %trace_id, "改密撤销写入失败，拒绝确认成功: {e}");
+                    return error_response(GatewayError::RevocationUnavailable, &trace_id);
+                }
                 tracing::info!(trace_id = %trace_id, "改密成功：token 已入网关黑名单(TTL={exp}s)");
             }
         } else {
@@ -1252,7 +1281,7 @@ mod tests {
             aud: None,
         };
         let token = sign_token(&claims, b"test-jwt-secret");
-        state.deny.revoke(&token, now_secs() + 3600).await;
+        state.deny.revoke(&token, now_secs() + 3600).await.unwrap();
         let app = auth_router(state);
         let req = Request::builder()
             .uri("/api/gl/vouchers")
@@ -1267,6 +1296,31 @@ mod tests {
             .to_bytes();
         let v: serde_json::Value = serde_json::from_slice(&body).expect("合法 JSON");
         assert_eq!(v["code"], 40101);
+    }
+
+    #[tokio::test]
+    async fn mw_auth_revoked_bearer_rejected_on_anonymous_path() {
+        let state = test_state();
+        let claims = Claims {
+            sub: Uuid::now_v7(),
+            role: "operator".to_string(),
+            exp: now_secs() + 3600,
+            iss: None,
+            aud: None,
+        };
+        let token = sign_token(&claims, b"test-jwt-secret");
+        state.deny.revoke(&token, now_secs() + 3600).await.unwrap();
+        let app = auth_router(state);
+        let req = Request::builder()
+            .uri("/api/auth/recovery")
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED);
+        let body = BodyExt::collect(resp.into_body()).await.unwrap().to_bytes();
+        let v: serde_json::Value = serde_json::from_slice(&body).expect("合法 JSON");
+        assert_eq!(v["code"], 40101, "匿名路径不得采信已注销令牌身份");
     }
 
     #[tokio::test]
@@ -1416,4 +1470,3 @@ mod tests {
         assert_eq!(token_exp_secs("eyJhIjoxfQ.!!!.sig"), None);
     }
 }
-

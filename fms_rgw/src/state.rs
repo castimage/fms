@@ -152,9 +152,8 @@ impl DenyRemote for RedisDenyRemote {
 ///
 /// 多网关共享(`auth.deny_store`=redis)，revoke双写，进程内表 + Redis远端，
 /// `is_revoked`先查进程内再查远端，任意实例登出全实例生效。故障语义，
-/// Redis不可达时撤销/查询为尽力而为(进程内表兜底本实例 + WARN，不阻断登出
-/// 主流程，refresh撤销权威在后端Redis黑名单)，与后端`CachePort` fail-closed
-/// 语义不同，网关侧撤销是ttl内的尽力失效层。
+/// 启用共享远端时写失败或查询失败均返回错误，调用方返回503并拒绝继续认证，
+/// 不得把未知撤销状态当成未撤销；仅 memory 模式没有远端故障面。
 ///
 /// 容量语义，条目ttl = 令牌自身exp，access默认2h量级，表大小与ttl内
 /// 登出令牌数成正比，上限有限；进程重启清空进程内表，redis 远端条目按自身
@@ -186,9 +185,9 @@ impl TokenDenyList {
     }
 
     /// 注销token，到期unix秒，空串忽略，进程内表 + 共享远端双写
-    pub async fn revoke(&self, token: &str, expire_at_secs: i64) {
+    pub async fn revoke(&self, token: &str, expire_at_secs: i64) -> Result<(), String> {
         if token.is_empty() {
-            return;
+            return Ok(());
         }
 
         self.inner
@@ -199,19 +198,19 @@ impl TokenDenyList {
         if let Some(r) = &self.remote
             && let Err(e) = r.set(&deny_key(token), expire_at_secs - now_secs())
         {
-            // 尽力而为，本实例进程内已生效，远端失败仅WARN，多实例撤销窗口
-            // 由后端refresh黑名单，Redis权威兜底
-            tracing::warn!(token_prefix = %&token[..token.len().min(8)], "登出撤销 Redis 写入失败(尽力而为): {e}");
+            tracing::error!(token_prefix = %&token[..token.len().min(8)], "登出撤销 Redis 写入失败: {e}");
+            return Err(e);
         }
+        Ok(())
     }
 
     /// 是否已注销，未过期，进程内命中即拒绝，未命中且配置共享远端则查 Redis
     /// 他实例登出的token全实例生效，过期条目顺带惰性清理
-    pub async fn is_revoked(&self, token: &str) -> bool {
+    pub async fn is_revoked(&self, token: &str) -> Result<bool, String> {
         {
             let mut m = self.inner.lock().await;
             match m.get(token) {
-                Some(&exp) if exp > now_secs() => return true,
+                Some(&exp) if exp > now_secs() => return Ok(true),
                 Some(_) => {
                     m.remove(token);
                 }
@@ -221,15 +220,15 @@ impl TokenDenyList {
 
         if let Some(r) = &self.remote {
             match r.get(&deny_key(token)) {
-                Ok(true) => return true,
+                Ok(true) => return Ok(true),
                 Ok(false) => {}
                 Err(e) => {
-                    // Redis不可达，回退本实例进程内表，尽力而为，不误伤正常请求
-                    tracing::warn!(token_prefix = %&token[..token.len().min(8)], "登出撤销 Redis 查询失败(回退进程内表): {e}");
+                    tracing::error!(token_prefix = %&token[..token.len().min(8)], "登出撤销 Redis 查询失败: {e}");
+                    return Err(e);
                 }
             }
         }
-        false
+        Ok(false)
     }
 
     /// 清扫全部过期条目(`periodic_cleanup`每60s调用，远端由ttl自动过期)
@@ -342,8 +341,8 @@ mod tests {
     async fn revoke_writes_local_and_remote() {
         let remote = Arc::new(FakeRemote { revoked: Mutex::new(HashMap::new()) });
         let deny = TokenDenyList::with_remote(Some(remote.clone()));
-        deny.revoke("tok-1", now_secs() + 3600).await;
-        assert!(deny.is_revoked("tok-1").await, "本地表应命中");
+        deny.revoke("tok-1", now_secs() + 3600).await.unwrap();
+        assert!(deny.is_revoked("tok-1").await.unwrap(), "本地表应命中");
         // 远端同步写入，键前缀与后端黑名单一致，模拟另一实例可查
         assert!(remote.revoked.lock().unwrap().contains_key("fms:blacklist:tok-1"));
     }
@@ -355,32 +354,32 @@ mod tests {
             revoked: Mutex::new(HashMap::from([("fms:blacklist:tok-9".to_string(), true)])),
         });
         let deny = TokenDenyList::with_remote(Some(remote));
-        assert!(deny.is_revoked("tok-9").await, "跨实例撤销应全实例生效");
-        assert!(!deny.is_revoked("tok-8").await, "远端无记录应放行");
+        assert!(deny.is_revoked("tok-9").await.unwrap(), "跨实例撤销应全实例生效");
+        assert!(!deny.is_revoked("tok-8").await.unwrap(), "远端无记录应放行");
     }
 
     #[tokio::test]
-    async fn failing_remote_falls_back_to_local() {
+    async fn failing_remote_rejects_unknown_revocation_state() {
         let deny = TokenDenyList::with_remote(Some(Arc::new(FailingRemote)));
-        deny.revoke("tok-2", now_secs() + 3600).await; // 尽力而为不panic
-        assert!(deny.is_revoked("tok-2").await, "远端写失败后本地表仍生效");
-        assert!(!deny.is_revoked("tok-unknown").await, "远端查失败回退放行(尽力而为)");
+        assert!(deny.revoke("tok-2", now_secs() + 3600).await.is_err());
+        assert_eq!(deny.is_revoked("tok-2").await, Ok(true), "本实例命中仍可拒绝");
+        assert!(deny.is_revoked("tok-unknown").await.is_err(), "远端不可用不得当作未撤销");
     }
 
     #[tokio::test]
     async fn memory_mode_local_only_behavior() {
         let deny = TokenDenyList::new();
-        deny.revoke("tok-3", now_secs() + 3600).await;
-        assert!(deny.is_revoked("tok-3").await);
-        assert!(!deny.is_revoked("tok-4").await);
+        deny.revoke("tok-3", now_secs() + 3600).await.unwrap();
+        assert!(deny.is_revoked("tok-3").await.unwrap());
+        assert!(!deny.is_revoked("tok-4").await.unwrap());
     }
 
     #[tokio::test]
     async fn expired_entry_lazily_cleaned_and_empty_token_ignored() {
         let deny = TokenDenyList::new();
-        deny.revoke("tok-exp", now_secs() - 10).await;
-        assert!(!deny.is_revoked("tok-exp").await, "过期条目视为未撤销并惰性清理");
-        deny.revoke("", now_secs() + 3600).await;
-        assert!(!deny.is_revoked("").await, "空 token 忽略");
+        deny.revoke("tok-exp", now_secs() - 10).await.unwrap();
+        assert!(!deny.is_revoked("tok-exp").await.unwrap(), "过期条目视为未撤销并惰性清理");
+        deny.revoke("", now_secs() + 3600).await.unwrap();
+        assert!(!deny.is_revoked("").await.unwrap(), "空 token 忽略");
     }
 }

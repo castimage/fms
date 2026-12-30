@@ -51,6 +51,7 @@ pub enum GatewayError {
         retry_after_secs: u64,
     }, // 503, code 50300上游熔断
     UpstreamUnavailable, // 503, code 50000上游不可达
+    RevocationUnavailable, // 503, code 50000令牌撤销存储不可用
     Internal(String),   // 500, code 50000内部错误
 }
 
@@ -64,7 +65,9 @@ impl GatewayError {
             GatewayError::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             GatewayError::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             GatewayError::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
-            GatewayError::CircuitOpen { .. } | GatewayError::UpstreamUnavailable => {
+            GatewayError::CircuitOpen { .. }
+            | GatewayError::UpstreamUnavailable
+            | GatewayError::RevocationUnavailable => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
             GatewayError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -81,7 +84,9 @@ impl GatewayError {
             GatewayError::MethodNotAllowed => 40500,
             GatewayError::RateLimited { .. } => 42900,
             GatewayError::CircuitOpen { .. } => 50300,
-            GatewayError::UpstreamUnavailable | GatewayError::Internal(_) => 50000,
+            GatewayError::UpstreamUnavailable
+            | GatewayError::RevocationUnavailable
+            | GatewayError::Internal(_) => 50000,
         }
     }
 
@@ -98,6 +103,7 @@ impl GatewayError {
             GatewayError::RateLimited { .. } => "rate limited".to_string(),
             GatewayError::CircuitOpen { .. } => "upstream circuit open".to_string(),
             GatewayError::UpstreamUnavailable => "上游不可达".to_string(),
+            GatewayError::RevocationUnavailable => "令牌撤销服务暂不可用".to_string(),
         }
     }
 }
