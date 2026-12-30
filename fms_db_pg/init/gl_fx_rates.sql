@@ -443,6 +443,7 @@ GRANT EXECUTE ON FUNCTION gl.fn_cron_voucher_number_check() TO fms_operator;
 -- * created_by 落 COALESCE(auth.current_uid, 种子 ADMIN_UID)，cron 无 guc 用户，
 -- 分录补 company_id，两列 NOT NULL 无缺省，缺失则凭证生成恒被拦截，
 -- * 逐资产累加累计折旧并 ACTIVE 转 DEPRECIATING，与 Java 同算法，
+-- * 与 Java 路径按同公司同期间咨询锁串行化，有效批次存在返回既有明细数，无有效批次时累加资产，
 -- * 凭证幂等键 idem_key='fa_depreciation:'+period，双路径互斥，先跑者胜，
 -- * 批次回填 voucher_id（fa.depreciation_runs 新增列，展示链路）。
 -- Java 侧 FaServiceImpl 同构生成 DRAFT 折旧凭证 + 回填 voucher_id，同文件批次。
@@ -464,6 +465,7 @@ DECLARE
     v_period_end  date;
     v_comp        uuid;
     v_lines       jsonb := '[]'::jsonb;
+    v_existing_lines jsonb;
     v_total       numeric := 0;
     v_cnt         bigint := 0;
     v_asset       record;
@@ -512,14 +514,19 @@ BEGIN
            AND status IN ('ACTIVE','DEPRECIATING')
         ORDER BY company_id
     LOOP
-        -- 防重复，该期间已存在 CONFIRMED 批次则跳过，DRAFT 旧批次清空重建，幂等
-        IF EXISTS (SELECT 1 FROM fa.depreciation_runs
-                    WHERE company_id = v_comp AND period = v_period
-                      AND status = 'CONFIRMED' AND deleted_at IS NULL) THEN
+        -- 同公司同期间共用事务级咨询锁，跨 Java 与 cron 路径串行化
+        PERFORM pg_advisory_xact_lock(
+            hashtextextended('fa_depreciation:' || v_comp::text || ':' || v_period, 0));
+        -- DRAFT 或 CONFIRMED 批次存在即返回既有明细数，无有效批次时累计折旧并落库
+        SELECT lines INTO v_existing_lines
+          FROM fa.depreciation_runs
+         WHERE company_id = v_comp AND period = v_period AND deleted_at IS NULL
+         ORDER BY created_at DESC
+         LIMIT 1;
+        IF FOUND THEN
+            v_cnt := v_cnt + COALESCE(jsonb_array_length(v_existing_lines), 0);
             CONTINUE;
         END IF;
-        DELETE FROM fa.depreciation_runs
-         WHERE company_id = v_comp AND period = v_period AND status = 'DRAFT';
 
         v_lines := '[]'::jsonb;
         v_total := 0;
@@ -553,8 +560,8 @@ BEGIN
                 v_total := v_total + v_amount;
                 v_cnt   := v_cnt + 1;
                 -- 统一(c)，计提生效落资产，与 Java FaServiceImpl 同口径，累计折旧累加 +
-                -- 首次计提 ACTIVE 转 DEPRECIATING，DRAFT 批次重建时 SELECT 已按最新累计折旧
-                -- 重算 v_cap，天然防同期间双计提
+                -- 首次计提 ACTIVE 转 DEPRECIATING，有效批次存在时提前返回，
+                -- 无有效批次时累计折旧并落库
                 UPDATE fa.assets
                    SET accumulated_depreciation = accumulated_depreciation + v_amount,
                        status = CASE WHEN status = 'ACTIVE' THEN 'DEPRECIATING' ELSE status END

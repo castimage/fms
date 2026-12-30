@@ -7,7 +7,6 @@ import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.Update;
 
-import java.util.List;
 import java.util.UUID;
 
 /**
@@ -15,7 +14,8 @@ import java.util.UUID;
  * 写入经自定义 insertRun——lines 参数显式 ::jsonb 转换落库（BaseMapper.insert 按 varchar
  * 绑定会触发 42804 'column lines is of type jsonb but expression is of type character varying'）；
  * 确认（DRAFT 转 CONFIRMED）为原子 UPDATE，NOT EXISTS 同公司同期间 CONFIRMED 双闸 +
- * 部分唯一索引 uk_depr_run 兜底（23505 映射 40900），防并发重复计提。
+ * 部分唯一索引 uk_depr_run(company_id, period) WHERE deleted_at IS NULL 兜底，防同期间多批次；
+ * 计提写路径以事务级咨询锁串行化 Java 手动路径与 cron 数据库函数。
  */
 public interface DepreciationRunMapper extends BaseMapper<DepreciationRun> {
 
@@ -28,7 +28,19 @@ public interface DepreciationRunMapper extends BaseMapper<DepreciationRun> {
             """)
     int insertRun(DepreciationRun run);
 
-    /** 同公司同期间批次（防重复检查）：CONFIRMED 存在则跳过本次计提；返回 null 表示无批次 */
+    /**
+     * 同公司同期间事务级咨询锁：Java 手动计提及 cron 数据库函数使用相同键串行化，
+     * 保证读有效批次、资产累计与批次落库处于同一临界区。
+     */
+    @Select("""
+            SELECT count(*)
+              FROM (SELECT pg_advisory_xact_lock(
+                               hashtextextended(
+                                   'fa_depreciation:' || #{companyId}::text || ':' || #{period}, 0))) locked
+            """)
+    int lockDepreciationPeriod(@Param("companyId") UUID companyId, @Param("period") String period);
+
+    /** 同公司同期间有效批次（防重复检查）：DRAFT 或 CONFIRMED 存在即返回既有结果 */
     @Select("""
             SELECT * FROM fa.depreciation_runs
              WHERE company_id = #{companyId}::uuid AND period = #{period}
@@ -42,22 +54,10 @@ public interface DepreciationRunMapper extends BaseMapper<DepreciationRun> {
                                           @Param("period") String period,
                                           @Param("status") String status);
 
-    /** 计提批次分页/明细数据源（分页插件改写） */
-    @Select("""
-            SELECT * FROM fa.depreciation_runs
-             WHERE deleted_at IS NULL
-               AND (#{companyId}::uuid IS NULL OR company_id = #{companyId}::uuid)
-               AND (#{period, jdbcType=VARCHAR} IS NULL OR #{period, jdbcType=VARCHAR} = ''
-                    OR period = #{period, jdbcType=VARCHAR})
-             ORDER BY created_at DESC, id
-            """)
-    List<DepreciationRun> selectRuns(@Param("companyId") UUID companyId,
-                                     @Param("period") String period);
-
     /**
-     * 批次确认（DRAFT 转 CONFIRMED，双闸防重复）：NOT EXISTS 同公司同期间 CONFIRMED
-     * （应用层双闸）+ 部分唯一索引 uk_depr_run(company_id, period) WHERE status='CONFIRMED'
-     * 终审（并发下 23505 映射 40900）；RLS update 策略（仅 DRAFT 可改）恒 0 行则 Service 40900。
+     * 批次确认（DRAFT 转 CONFIRMED）：NOT EXISTS 同公司同期间 CONFIRMED 应用层双闸 +
+     * 有效批次唯一索引终审（23505 映射 40900）；RLS update 策略（仅 DRAFT 可改）
+     * 恒 0 行则 Service 40900。
      *
      * @param id 批次 id
      * @return 影响行数（0 = 状态非 DRAFT 或同期间已有 CONFIRMED）

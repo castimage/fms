@@ -11,7 +11,7 @@ import java.util.UUID;
 /**
  * 固定资产模块业务接口（资产卡片 CRUD/处置/报废 + 折旧计提批次）：
  * 折旧计提为 Service 计算（直线/双倍余额递减、计提额封顶）+ 批量写批次
- * （DRAFT 重建、CONFIRMED 存在跳过），确认走原子 UPDATE + 部分唯一索引双闸防重复。
+ * （同期间任一批次存在即返回原结果），确认走原子 UPDATE + 部分唯一索引防重复。
  */
 public interface FaService {
 
@@ -39,7 +39,8 @@ public interface FaService {
     /**
      * 折旧计提（Service 计算 + 批量写）：直线法 monthly=(原值-残值)/月数、
      * 双倍余额递减 monthly=净值*2/月数，计提额封顶（≤原值-残值-已计提）；
-     * CONFIRMED 批次存在则跳过、DRAFT 旧批次软删重建（幂等）；计提后生成折旧凭证草稿
+     * 先取同公司同期间事务级咨询锁，DRAFT 或 CONFIRMED 批次存在则直接返回既有明细数；
+     * 仅无有效批次时累加资产并落库，计提后生成折旧凭证草稿
      * （DRAFT，幂等键 fa_depreciation:+period 与 cron PG 路径互斥）并回填批次 voucher_id。
      *
      * @return 参与计提的资产数

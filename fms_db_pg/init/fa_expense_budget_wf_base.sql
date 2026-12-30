@@ -126,7 +126,7 @@ COMMENT ON COLUMN fa.assets.net_value IS '净值 = 原值 - 累计折旧（生�
 CREATE INDEX IF NOT EXISTS idx_asset_status   ON fa.assets (status);
 CREATE INDEX IF NOT EXISTS idx_asset_category ON fa.assets (company_id, category);
 
--- fa.depreciation_runs 折旧批次（period 唯一按公司，CONFIRMED 批次仅一条防重复计提，部分唯一索引）
+-- fa.depreciation_runs 折旧批次（同公司同期间最多一条有效批次，部分唯一索引防并发重复计提）
 CREATE TABLE IF NOT EXISTS fa.depreciation_runs (
     id          uuid          PRIMARY KEY DEFAULT uuidv7(),
     company_id  uuid          NOT NULL,
@@ -139,10 +139,25 @@ CREATE TABLE IF NOT EXISTS fa.depreciation_runs (
     updated_at  TIMESTAMPTZ   NOT NULL DEFAULT now(),
     deleted_at  TIMESTAMPTZ
 );
-COMMENT ON TABLE fa.depreciation_runs IS '折旧计提批次（CONFIRMED 后同公司同期间唯一，防重复计提）';
+COMMENT ON TABLE fa.depreciation_runs IS '折旧计提批次（同公司同期间最多一条有效批次，重复执行返回既有结果）';
 
-CREATE UNIQUE INDEX IF NOT EXISTS uk_depr_run ON fa.depreciation_runs (company_id, period)
-    WHERE status = 'CONFIRMED';
+-- 同公司同期间只保留一条有效批次，优先 CONFIRMED，否则保留最新一批，其余软删
+WITH ranked AS (
+    SELECT id,
+           row_number() OVER (
+               PARTITION BY company_id, period
+               ORDER BY (status = 'CONFIRMED') DESC, created_at DESC, id DESC) AS rn
+      FROM fa.depreciation_runs
+     WHERE deleted_at IS NULL
+)
+UPDATE fa.depreciation_runs d
+   SET deleted_at = now()
+  FROM ranked r
+ WHERE d.id = r.id AND r.rn > 1;
+
+DROP INDEX IF EXISTS fa.uk_depr_run;
+CREATE UNIQUE INDEX uk_depr_run ON fa.depreciation_runs (company_id, period)
+    WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_depr_run ON fa.depreciation_runs (company_id, period);
 
 -- expense 费用报销模块，2 表
@@ -1042,7 +1057,7 @@ END
 $$;
 
 -- fa.fn_run_depreciation(p_company_id, p_period) 折旧计提，直线法 monthly=，原值-残值/月数，双倍余额递减 monthly=净值*2/月数，单资产计提额封顶，不超过 原值-残值-已计提
--- 产物，fa.depreciation_runs（DRAFT 批次，重复执行先清旧 DRAFT）+ 折旧凭证草稿（科目按 code='1601'/'6602' 查询，科目不存在或凭证结构不兼容时跳过凭证生成仅记录批次，容错设计），供 queues_cron.sql 注册的 pg_cron 任务 fa-depreciation 调用（p_company_id NULL = 全部公司）
+-- 产物，fa.depreciation_runs（同公司同期间事务级咨询锁串行化，有效批次存在即返回既有明细数，无有效批次时更新资产）+ 折旧凭证草稿（科目按 code='1601'/'6602' 查询，科目不存在或凭证结构不兼容时跳过凭证生成仅记录批次，容错设计），供 queues_cron.sql 注册的 pg_cron 任务 fa-depreciation 调用（p_company_id NULL = 全部公司）
 CREATE OR REPLACE FUNCTION fa.fn_run_depreciation(
     p_company_id uuid    DEFAULT NULL,
     p_period     text    DEFAULT NULL)
@@ -1056,6 +1071,7 @@ DECLARE
     v_period_end  date;
     v_comp        uuid;
     v_lines       jsonb := '[]'::jsonb;
+    v_existing_lines jsonb;
     v_total       numeric := 0;
     v_cnt         bigint := 0;
     v_asset       record;
@@ -1103,14 +1119,19 @@ BEGIN
            AND status IN ('ACTIVE','DEPRECIATING')
         ORDER BY company_id
     LOOP
-        -- 防重复，该期间已存在 CONFIRMED 批次则跳过，DRAFT 旧批次清空重建，幂等
-        IF EXISTS (SELECT 1 FROM fa.depreciation_runs
-                    WHERE company_id = v_comp AND period = v_period
-                      AND status = 'CONFIRMED' AND deleted_at IS NULL) THEN
+        -- 同公司同期间共用事务级咨询锁，跨 Java 与 cron 路径串行化
+        PERFORM pg_advisory_xact_lock(
+            hashtextextended('fa_depreciation:' || v_comp::text || ':' || v_period, 0));
+        -- DRAFT 或 CONFIRMED 批次存在即返回既有明细数，无有效批次时累计折旧并落库
+        SELECT lines INTO v_existing_lines
+          FROM fa.depreciation_runs
+         WHERE company_id = v_comp AND period = v_period AND deleted_at IS NULL
+         ORDER BY created_at DESC
+         LIMIT 1;
+        IF FOUND THEN
+            v_cnt := v_cnt + COALESCE(jsonb_array_length(v_existing_lines), 0);
             CONTINUE;
         END IF;
-        DELETE FROM fa.depreciation_runs
-         WHERE company_id = v_comp AND period = v_period AND status = 'DRAFT';
 
         v_lines := '[]'::jsonb;
         v_total := 0;
@@ -1146,7 +1167,7 @@ BEGIN
             END IF;
         END LOOP;
 
-        -- 批次记录（DRAFT 先落库，CONFIRM 由业务确认，同公司同期间仅一条 CONFIRMED 由 uk_depr_run 保证）
+        -- 批次记录（DRAFT 先落库，CONFIRM 由业务确认，同公司同期间仅一条有效批次由 uk_depr_run 保证）
         INSERT INTO fa.depreciation_runs (company_id, period, run_by, status, lines)
         VALUES (v_comp, v_period, auth.current_uid(), 'DRAFT', v_lines);
 
@@ -1180,7 +1201,7 @@ BEGIN
 END
 $$;
 COMMENT ON FUNCTION fa.fn_run_depreciation(uuid,text)
-    IS '折旧计提：直线/双倍余额 -> depreciation_runs 批次 + 折旧凭证草稿（防重复：CONFIRMED 批次存在则跳过）';
+    IS '折旧计提：直线/双倍余额 -> depreciation_runs 批次 + 折旧凭证草稿（同期间咨询锁串行化，有效批次存在返回既有明细数）';
 
 -- fa.fn_asset_immutable 资产不可变触发器函数，处置/报废（DISPOSED/SCRAPPED）后禁止 UPDATE/DELETE，对全员生效，含 superuser
 CREATE OR REPLACE FUNCTION fa.fn_asset_immutable()

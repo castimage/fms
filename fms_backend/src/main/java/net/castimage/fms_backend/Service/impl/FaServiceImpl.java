@@ -46,13 +46,14 @@ import java.util.*;
 /**
  * 固定资产模块业务实现：折旧计提在 Service 侧计算（直线/双倍余额递减 + 计提额封顶，
  * 与 PG 函数 fa.fn_run_depreciation 同口径）并批量写 depreciation_runs（DRAFT 批次，
- * lines JSONB 由 fastjson2 组装，落库经 ::jsonb 显式转换）；计提同时生效落资产——
- * ACTIVE 转 DEPRECIATING（首次）+ 累计折旧累加（同一期间 DRAFT 重建幂等跳过防双计提）；
+ * lines JSONB 由 fastjson2 组装，落库经 ::jsonb 显式转换）；同公司同期间先取事务级咨询锁，
+ * 有效批次存在即返回原结果，无有效批次时执行 ACTIVE 转 DEPRECIATING（首次）+
+ * 累计折旧累加并落库，资产累计与批次写入只执行一次；
  * 双路径统一：计提后生成折旧凭证草稿（DRAFT，科目经 gl.fn_depr_accounts 按 um.params
  * fa.depr.*.account 解析，幂等键 fa_depreciation:+period 与 cron PG 路径互斥）并回填
  * 批次 voucher_id（前端可跳转凭证）；凭证生成失败容错跳过不阻断批次落库；
- * 确认走 DepreciationRunMapper.confirm 原子 UPDATE（NOT EXISTS 同公司同期间 CONFIRMED
- * 双闸 + 部分唯一索引 uk_depr_run 兜底 23505 映射 40900）；
+ * 确认走 DepreciationRunMapper.confirm 原子 UPDATE（仅 DRAFT 且同期间无 CONFIRMED，
+ * 有效批次唯一索引 uk_depr_run 兜底 23505 映射 40900）；
  * 删除冻结：仅 ACTIVE 可软删，DEPRECIATING/DISPOSED/SCRAPPED 一律 40900
  * （trg_asset_immutable 对处置/报废终审 RAISE 映射 40900 兜底）。
  */
@@ -236,9 +237,9 @@ public class FaServiceImpl implements FaService {
      * 双倍余额递减：monthly = round((原值 - 累计折旧) * 2 / 月数, 2)
      * 计提额封顶：amount = min(monthly, 原值 - 残值 - 累计折旧)（<=0 不计提）
      *
-     * 批次写：CONFIRMED 批次存在（同公司同期间）则跳过返回 0；DRAFT 旧批次软删重建（幂等，
-     * 旧批次已计提资产本次跳过落资产防双计提）；计提生效落资产（ACTIVE 转 DEPRECIATING +
-     * 累计折旧累加，net_value 生成列联动）；
+     * 批次写：先取同公司同期间事务级咨询锁，DRAFT 或 CONFIRMED 批次存在则返回既有明细数，
+     * 资产读取与更新只在无有效批次路径执行，计提时 ACTIVE 转 DEPRECIATING +
+     * 累计折旧累加（net_value 生成列联动）；
      * lines JSONB（[{asset_id,asset_code,category,amount,method}]）fastjson2 组装批量落库
      * （::jsonb 显式转换）；
      * 计提范围 = status IN (ACTIVE,DEPRECIATING) 且 start_date 早于期间末日
@@ -255,28 +256,11 @@ public class FaServiceImpl implements FaService {
         }
         String p = normalizePeriod(period);
         LocalDate periodEnd = YearMonth.parse(p).atEndOfMonth();
-        // 防重复：该期间已存在 CONFIRMED 批次则跳过（部分唯一索引 uk_depr_run 兜底）
-        DepreciationRun existing = depreciationRunMapper.selectByCompanyPeriod(companyId, p, "CONFIRMED");
+        // 先取同公司同期间事务级咨询锁，跨 Java 与 cron 路径串行化后再查有效批次
+        depreciationRunMapper.lockDepreciationPeriod(companyId, p);
+        DepreciationRun existing = depreciationRunMapper.selectByCompanyPeriod(companyId, p, null);
         if (existing != null) {
-            return 0;
-        }
-        // 幂等：DRAFT 旧批次软删重建（统一经 auth.fn_soft_delete 闸口）；
-        // 先解析旧批次 lines 记录本期间已计提资产（重建时跳过，防同一期间重复 run 双计提）
-        Set<UUID> appliedThisPeriod = new HashSet<>();
-        List<DepreciationRun> oldDrafts = depreciationRunMapper.selectRuns(companyId, p);
-        for (DepreciationRun old : oldDrafts) {
-            if ("DRAFT".equals(old.getStatus())) {
-                if (old.getLines() != null && !old.getLines().isBlank()) {
-                    JSONArray arr = JSON.parseArray(old.getLines());
-                    for (int i = 0; i < arr.size(); i++) {
-                        String aid = arr.getJSONObject(i).getString("asset_id");
-                        if (aid != null) {
-                            appliedThisPeriod.add(UUID.fromString(aid));
-                        }
-                    }
-                }
-                authFunctionMapper.fnSoftDelete("fa", "depreciation_runs", old.getId());
-            }
+            return countDepreciationLines(existing);
         }
 
         List<Asset> assets = assetMapper.selectList(new LambdaQueryWrapper<Asset>()
@@ -320,17 +304,14 @@ public class FaServiceImpl implements FaService {
                 line.put("amount", amount);
                 line.put("method", asset.getDepreciationMethod());
                 lines.add(line);
-                // 计提生效落资产：ACTIVE 转 DEPRECIATING（首次）+ 累计折旧累加（净值生成列联动）；
-                // 同一期间旧 DRAFT 重建时已计提资产跳过（防重复累加）
-                if (!appliedThisPeriod.contains(asset.getId())) {
-                    Asset patch = new Asset();
-                    patch.setId(asset.getId());
-                    patch.setAccumulatedDepreciation(asset.getAccumulatedDepreciation().add(amount));
-                    if ("ACTIVE".equals(asset.getStatus())) {
-                        patch.setStatus("DEPRECIATING");
-                    }
-                    assetMapper.updateById(patch);
+                // 无有效批次路径执行资产累计与状态迁移，净值为生成列
+                Asset patch = new Asset();
+                patch.setId(asset.getId());
+                patch.setAccumulatedDepreciation(asset.getAccumulatedDepreciation().add(amount));
+                if ("ACTIVE".equals(asset.getStatus())) {
+                    patch.setStatus("DEPRECIATING");
                 }
+                assetMapper.updateById(patch);
                 totalAmount = totalAmount.add(amount);
                 count++;
             }
@@ -422,6 +403,15 @@ public class FaServiceImpl implements FaService {
         voucherLineMapper.insert(line);
     }
 
+    /** 有效折旧批次的既有计提资产数，供有效批次路径返回原明细数 */
+    private long countDepreciationLines(DepreciationRun run) {
+        if (run.getLines() == null || run.getLines().isBlank()) {
+            return 0;
+        }
+        JSONArray arr = JSON.parseArray(run.getLines());
+        return arr == null ? 0 : arr.size();
+    }
+
     /** {@inheritDoc} */
     @Override
     @Transactional(readOnly = true)
@@ -444,9 +434,9 @@ public class FaServiceImpl implements FaService {
     /**
      * {@inheritDoc}
      *
-     * 确认（DRAFT 转 CONFIRMED）：应用层 NOT EXISTS 同公司同期间 CONFIRMED 双闸 +
-     * 部分唯一索引 uk_depr_run(company_id, period) WHERE status='CONFIRMED' 终审
-     * （并发下 23505 映射 40900 由异常映射）；RLS update 策略（仅 DRAFT 可改）兜底恒 0 行则 40900。
+     * 确认（DRAFT 转 CONFIRMED）：原子 UPDATE 校验 DRAFT 且同公司同期间无 CONFIRMED，
+     * 有效批次唯一索引 uk_depr_run(company_id, period) WHERE deleted_at IS NULL 防多批次
+     * （23505 由异常映射）；RLS update 策略（仅 DRAFT 可改）兜底恒 0 行则 40900。
      */
     @Override
     @Transactional
