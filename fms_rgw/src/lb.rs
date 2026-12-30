@@ -1,6 +1,6 @@
 //! 多上游负载均衡池(`UpstreamPool`)，每实例独立`UpstreamClient` + 健康位 + 在途计数，
-//! 支持round-robin / random / least-conn / ip-hash / auto五种模式，转发失败自动重试
-//! 下一个健康实例，连续失败 ≥3标记down，故障剔除，健康探测成功恢复，重新纳入。
+//! 支持round-robin / random / least-conn / ip-hash / auto五种模式，仅连接建立失败
+//! 自动重试下一个健康实例，连续失败 ≥3标记down，故障剔除，健康探测成功恢复，重新纳入。
 //! 随机与哈希委托成熟库，random 用 rand 线程随机源，ip-hash 用 fnv crate 的
 //! FNV-1a 逐字节哈希。
 //! servers为空时内部等价vec![base_url]，单上游任何模式行为一致，
@@ -148,7 +148,7 @@ pub struct UpstreamPool {
     mode: LbMode,
     /// round-robin轮转计数
     rr_counter: AtomicUsize,
-    /// 转发失败自动重试次数上限，仅重试健康实例
+    /// 连接建立失败自动重试次数上限，仅重试健康实例；请求可能已送达后不重发
     retry_count: usize,
 }
 
@@ -270,9 +270,10 @@ impl UpstreamPool {
         best.map(|(idx, _)| idx)
     }
 
-    /// 转发，http路径，按模式选实例，重建上游请求，交该实例 send，
-    /// 失败按`retry_count`重试下一个健康实例，连续失败 ≥3标记down，故障剔除，
-    /// 全部重试失败返回最后一次错误。
+    /// 转发，http路径，按模式选实例，重建上游请求，交该实例 send。
+    /// 仅连接建立失败按`retry_count`重试下一个健康实例；请求可能已送达后的
+    /// 超时、断连、响应中断直接返回失败，不重发，避免重复提交和复用nonce。
+    /// 连续失败 ≥3标记down，故障剔除，全部尝试失败返回最后一次错误。
     ///
     /// 请求重建，axum `Body`不可`Clone`、`Request`无法整体克隆，先取出
     /// `BufferedBody`，bytes 与头模板(`HeaderMap`可`Clone`)，每次尝试基于模板为
@@ -338,9 +339,15 @@ impl UpstreamPool {
                     return Ok(resp);
                 }
                 Err(e) => {
+                    let retryable = matches!(&e, ProxyError::Connect);
                     last_err = e;
                     let down = entry.record_failure();
-                    warn!(url = %entry.base_url, attempt, error = %last_err, down, "上游实例转发失败，尝试下一健康实例");
+                    if retryable {
+                        warn!(url = %entry.base_url, attempt, error = %last_err, down, "上游连接建立失败，尝试下一健康实例");
+                    } else {
+                        warn!(url = %entry.base_url, attempt, error = %last_err, down, "上游请求可能已送达，失败后不重试");
+                        break;
+                    }
                 }
             }
         }
@@ -444,6 +451,7 @@ fn fnv1a(s: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// 测试池构造，url只需合法(`UpstreamClient`惰性建连，不触网)
     fn test_pool(urls: Vec<String>, mode: &str) -> UpstreamPool {
@@ -583,6 +591,121 @@ mod tests {
             .unwrap();
         let err = pool.forward(req, None).await.expect_err("全 down 应快速失败");
         assert!(matches!(err, ProxyError::Connect), "无健康实例返回 Connect 语义");
+    }
+
+    async fn read_request_head(stream: &mut tokio::net::TcpStream) -> String {
+        let mut buf = Vec::with_capacity(1024);
+        let mut chunk = [0_u8; 1024];
+        loop {
+            let n = stream.read(&mut chunk).await.expect("读取上游请求");
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&buf).to_string()
+    }
+
+    fn signed_post_request() -> Request<Body> {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("http://client.example/api/write")
+            .header("x-fms-signature", "t=1&nonce=same-nonce&sig=test")
+            .body(Body::empty())
+            .expect("请求构造");
+        req.extensions_mut()
+            .insert(BufferedBody(Bytes::from_static(b"payload")));
+        req
+    }
+
+    #[tokio::test]
+    async fn forward_retries_next_instance_when_connect_fails() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("健康上游绑定");
+        let healthy_port = listener.local_addr().expect("健康上游地址").port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("接受重试请求");
+            let head = read_request_head(&mut stream).await;
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+                )
+                .await
+                .expect("写回响应");
+            head
+        });
+        let cfg = UpstreamCfg {
+            servers: vec![
+                "http://fms-retry-probe.invalid".to_string(),
+                format!("http://127.0.0.1:{healthy_port}"),
+            ],
+            mode: "round-robin".to_string(),
+            retry_count: 2,
+            ..UpstreamCfg::default()
+        };
+        let pool = UpstreamPool::new(&cfg).expect("测试池构造");
+        let resp = tokio::time::timeout(
+            Duration::from_secs(2),
+            pool.forward(signed_post_request(), None),
+        )
+        .await
+        .expect("重试总时限")
+        .expect("连接失败后应切换健康实例");
+        assert_eq!(resp.status(), 200);
+        let head = server.await.expect("服务任务结束");
+        assert!(head.starts_with("POST /api/write HTTP/1.1"), "实际请求：{head}");
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("x-fms-signature: t=1&nonce=same-nonce&sig=test"),
+            "原nonce仅在未送达的连接失败后随同一签名重发，实际请求：{head}"
+        );
+    }
+
+    #[tokio::test]
+    async fn forward_does_not_retry_after_request_may_have_been_delivered() {
+        let broken = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("故障上游绑定");
+        let broken_port = broken.local_addr().expect("故障上游地址").port();
+        let standby = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("备用上游绑定");
+        let standby_port = standby.local_addr().expect("备用上游地址").port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = broken.accept().await.expect("接受首请求");
+            let head = read_request_head(&mut stream).await;
+            drop(stream);
+            head
+        });
+        let cfg = UpstreamCfg {
+            servers: vec![
+                format!("http://127.0.0.1:{broken_port}"),
+                format!("http://127.0.0.1:{standby_port}"),
+            ],
+            mode: "round-robin".to_string(),
+            retry_count: 2,
+            ..UpstreamCfg::default()
+        };
+        let pool = UpstreamPool::new(&cfg).expect("测试池构造");
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            pool.forward(signed_post_request(), None),
+        )
+        .await
+        .expect("故障总时限")
+        .expect_err("请求送达后断连应返回失败");
+        assert!(
+            !matches!(err, ProxyError::Connect),
+            "连接已建立后的错误不得标为可重试Connect，实际为{err:?}"
+        );
+        let head = server.await.expect("故障服务任务结束");
+        assert!(head.starts_with("POST /api/write HTTP/1.1"), "首实例确已收到请求");
+        let retried = tokio::time::timeout(Duration::from_millis(200), standby.accept()).await;
+        assert!(retried.is_err(), "请求可能已送达后不得向备用实例重发");
     }
 
     #[test]

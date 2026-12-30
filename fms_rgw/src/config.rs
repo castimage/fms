@@ -399,7 +399,8 @@ pub struct UpstreamCfg {
     ///
     /// `FMS_RGW_UPSTREAM_MODE`覆盖
     pub mode: String,
-    /// 转发失败自动重试次数上限，仅重试健康实例，默认2次，初次 + 2次重试
+    /// 连接建立失败自动重试次数上限，仅重试健康实例，默认2次，初次 + 2次重试；
+    /// 请求可能已送达后的超时、断连或响应失败不重发
     pub retry_count: usize,
     /// 请求超时时间，默认30s
     pub request_timeout_secs: u64,

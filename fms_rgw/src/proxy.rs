@@ -2,7 +2,7 @@
 //! forward用`mw_sign`缓冲的`BufferedBody`重建上游请求(含`/api`前缀 + `X-Forwarded-For`/`Proto`)，
 //! 响应头到达即返回、响应体流式透传，流式阶段不设超时，不中断大报表下载，
 //! 熔断联动`is_ready`/record，非2xx透传原状态码，hop-by-hop头剥离。
-//! `proxy_handler`经`UpstreamPool`(`lb.rs`)选实例 + 失败重试转发，
+//! `proxy_handler`经`UpstreamPool`(`lb.rs`)选实例 + 仅连接建立失败重试转发，
 //! 全局熔断粒度降为整体兜底(任一实例成功即record，true，最后一次错误才record，false，
 //! 实例级健康由pool探测/剔除管理)
 //!
@@ -119,7 +119,7 @@ impl UpstreamClient {
         let fut = self.client.request(req);
         match tokio::time::timeout(self.request_timeout, fut).await {
             Err(_) => Err(ProxyError::Timeout),
-            Ok(Err(e)) => Err(map_hyper_error(e)),
+            Ok(Err(e)) => Err(map_client_error(&e)),
             Ok(Ok(resp)) => {
                 // 上游Incoming体则转 axum Body 流，逐帧转发，不缓冲、不collect
                 let (parts, incoming) = resp.into_parts();
@@ -234,17 +234,25 @@ pub(crate) fn build_upstream_request_from(
         .map_err(|_| ProxyError::InvalidUri)
 }
 
-/// hyper底层错误映射业务错误分类，连接/超时/其余io
-fn map_hyper_error(e: impl std::fmt::Display) -> ProxyError {
-    // hyper 1无is_connect/is_timeout，hyper_util legacy Error亦如此，按错误文本归类
-    let msg = e.to_string().to_lowercase();
-    if msg.contains("connect") || msg.contains("refused") || msg.contains("dns") {
-        ProxyError::Connect
-    } else if msg.contains("timed out") || msg.contains("timeout") {
-        ProxyError::Timeout
-    } else {
-        ProxyError::Send
+/// hyper_util legacy客户端错误分类。
+///
+/// `is_connect()`只在连接建立阶段失败时为真，DNS、拒绝连接等尚未向上游发送
+/// 请求字节的情况才可安全换实例重试。连接建立后的超时、重置、响应中断一律
+/// 归为`Send`/`Timeout`，调用方不得重试，否则可能重复执行已送达的写请求，
+/// 并在重签缺失时复用同一nonce触发后端防重放拒绝。
+fn map_client_error(e: &hyper_util::client::legacy::Error) -> ProxyError {
+    if e.is_connect() {
+        return ProxyError::Connect;
     }
+    let mut source = std::error::Error::source(e);
+    while let Some(err) = source {
+        let msg = err.to_string().to_lowercase();
+        if msg.contains("timed out") || msg.contains("timeout") {
+            return ProxyError::Timeout;
+        }
+        source = err.source();
+    }
+    ProxyError::Send
 }
 
 /// 组装上游uri，`base_url`，去尾部斜杠+ 原path(含`/api`前缀)+ query，如有
@@ -386,10 +394,10 @@ pub async fn proxy_handler(
         req.headers_mut().insert(X_FORWARDED_PROTO, hv);
     }
 
-    // 转发，超时30s覆盖连接+头交换，多上游经pool选实例 + 失败自动重试
+    // 转发，超时30s覆盖连接+头交换，多上游经pool选实例 + 仅连接建立失败自动重试
     // 连续失败 ≥3剔除、健康探测恢复，客户端ip供ip-hash模式使用
     // 连接对端地址，不可伪造，与限流/日志同源。
-    // 熔断记录，任一实例成功record(true)，全部重试失败，最后一次错误才record(false)，
+    // 熔断记录，任一实例成功record(true)，最终失败才record(false)，
     // 多实例下熔断粒度降为整体兜底，实例级由健康探测管理
     let ip = extract_client_ip(&req);
     match state.upstream.forward(req, ip.as_deref()).await {
@@ -612,34 +620,57 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn map_hyper_error_classifies_by_message() {
-        // 注，实现按错误文本子串归类，"connection reset by peer" 含 "connect" 子串则归 Connect
-        assert!(matches!(
-            map_hyper_error("tcp connect error: connection refused"),
-            ProxyError::Connect
-        ));
-        assert!(matches!(
-            map_hyper_error("connection reset by peer"),
-            ProxyError::Connect
-        ));
-        assert!(matches!(
-            map_hyper_error("dns error: no host"),
-            ProxyError::Connect
-        ));
-        assert!(matches!(
-            map_hyper_error("operation timed out"),
-            ProxyError::Timeout
-        ));
-        assert!(matches!(
-            map_hyper_error("error: timeout exceeded"),
-            ProxyError::Timeout
-        ));
-        assert!(matches!(map_hyper_error("broken pipe"), ProxyError::Send));
-        assert!(matches!(
-            map_hyper_error("io error: unexpected eof"),
-            ProxyError::Send
-        ));
+    #[tokio::test]
+    async fn client_connect_failure_is_retryable_connect() {
+        // `.invalid`保留域名解析必然失败，且失败发生在请求送达之前
+        let host = "fms-retry-probe.invalid";
+        let client = UpstreamClient::new(
+            format!("http://{host}"),
+            Duration::from_secs(5),
+            Duration::from_secs(60),
+            16,
+        )
+        .expect("客户端构造");
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("http://{host}/api/x"))
+            .body(Body::from("payload"))
+            .expect("请求构造");
+        let err = client.send(req).await.expect_err("无法解析域名应连接失败");
+        assert!(
+            matches!(err, ProxyError::Connect),
+            "连接建立失败必须保留可重试分类，实际为{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn client_failure_after_connect_is_not_retryable_connect() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("监听绑定");
+        let port = listener.local_addr().expect("监听地址").port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("接受连接");
+            drop(stream);
+        });
+        let client = UpstreamClient::new(
+            format!("http://127.0.0.1:{port}"),
+            Duration::from_secs(2),
+            Duration::from_secs(60),
+            16,
+        )
+        .expect("客户端构造");
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("http://127.0.0.1:{port}/api/x"))
+            .body(Body::from("payload"))
+            .expect("请求构造");
+        let err = client.send(req).await.expect_err("上游关闭连接应失败");
+        assert!(
+            matches!(err, ProxyError::Send | ProxyError::Timeout),
+            "连接建立后的断连不得分类为可重试Connect，实际为{err:?}"
+        );
+        server.await.expect("服务任务结束");
     }
 
     #[test]
