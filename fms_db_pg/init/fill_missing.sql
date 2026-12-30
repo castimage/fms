@@ -309,13 +309,15 @@ COMMENT ON TABLE log.access_logs IS
 COMMENT ON COLUMN log.access_logs.user_id IS '会话用户 id（网关注入；匿名请求为 NULL）';
 COMMENT ON COLUMN log.access_logs.request_headers IS '请求头快照 jsonb（敏感头脱敏后入库）';
 
--- rls，仅已认证会话可读，表级授权仅 fms_auditor（L3，auditor/admin）
+-- rls，仅审计职责与管理员可读，普通经办、查阅和报表会话即使持表级授权也按行拒绝
 ALTER TABLE log.access_logs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE log.access_logs FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS access_logs_select ON log.access_logs;
 CREATE POLICY access_logs_select ON log.access_logs
-    FOR SELECT USING (auth.current_uid() IS NOT NULL);
-GRANT SELECT ON log.access_logs TO fms_auditor, fms_operator;      -- L3，仅 auditor/admin（admin 映射 fms_operator）
+    FOR SELECT USING (auth.has_role('fms_auditor')
+                      OR current_user = 'fms_admin'
+                      OR auth.is_admin());
+GRANT SELECT ON log.access_logs TO fms_auditor, fms_operator;      -- admin 映射 fms_operator，普通 operator 由策略拒绝
 -- 补齐，init/rpt_log_base.sql文件未授予 log schema USAGE，无此授权上表 GRANT 无法生效
 GRANT USAGE ON SCHEMA log TO fms_auditor;
 

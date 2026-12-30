@@ -548,11 +548,47 @@ EXCEPTION WHEN OTHERS THEN
     INSERT INTO grant_check_results VALUES ('函数属主约定', false);
 END $$;
 
+-- 日志读取范围：access_logs 与 task_runs 仅审计职责与管理员可见，普通会话不得再读
+-- 核对最终生效策略而非仅表级 GRANT，避免 fms_operator 为管理员通道保留表权限时被误放行
+DO $$
+DECLARE v_ok boolean := true; v_cnt int;
+BEGIN
+    SELECT count(*) INTO v_cnt
+      FROM pg_policies
+     WHERE schemaname = 'log' AND tablename = 'access_logs'
+       AND policyname = 'access_logs_select' AND cmd = 'SELECT'
+       AND qual ILIKE '%fms_auditor%' AND qual ILIKE '%is_admin()%'
+       AND qual NOT ILIKE '%current_uid()%';
+    IF v_cnt <> 1 THEN
+        v_ok := false;
+        RAISE NOTICE 'WARN: log.access_logs 读取策略未收敛到审计/管理员';
+    END IF;
+    SELECT count(*) INTO v_cnt
+      FROM pg_policies
+     WHERE schemaname = 'log' AND tablename = 'task_runs'
+       AND policyname = 'log_task_runs_select' AND cmd = 'SELECT'
+       AND qual ILIKE '%fms_auditor%' AND qual ILIKE '%is_admin()%'
+       AND qual NOT ILIKE '%current_uid()%';
+    IF v_cnt <> 1 THEN
+        v_ok := false;
+        RAISE NOTICE 'WARN: log.task_runs 读取策略未收敛到审计/管理员';
+    END IF;
+    IF v_ok THEN
+        RAISE NOTICE 'PASS: 日志读取范围（access_logs/task_runs 仅 auditor/admin）';
+    ELSE
+        RAISE NOTICE 'FAIL: 日志读取范围';
+    END IF;
+    INSERT INTO grant_check_results VALUES ('日志读取范围', v_ok);
+EXCEPTION WHEN OTHERS THEN
+    RAISE NOTICE 'FAIL: 日志读取范围（异常：%）', SQLERRM;
+    INSERT INTO grant_check_results VALUES ('日志读取范围', false);
+END $$;
+
 -- 汇总
 -- 条数守卫，结果表行数须等于断言总数，少于总数即说明有断言整条丢失
 -- 该类丢失只表现为计数变小，看的人无从察觉，故一并报出并以 FAIL 措辞提示
 DO $$
-DECLARE v_ok int; v_fail int; v_expect int := 16;
+DECLARE v_ok int; v_fail int; v_expect int := 17;
 BEGIN
     SELECT count(*) FILTER (WHERE ok), count(*) FILTER (WHERE NOT ok)
       INTO v_ok, v_fail FROM grant_check_results;

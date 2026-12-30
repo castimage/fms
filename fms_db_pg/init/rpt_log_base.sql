@@ -278,7 +278,9 @@ ALTER TABLE log.task_runs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE log.task_runs FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS log_task_runs_select ON log.task_runs;
 CREATE POLICY log_task_runs_select ON log.task_runs
-    FOR SELECT USING (auth.current_uid() IS NOT NULL);
+    FOR SELECT USING (auth.has_role('fms_auditor')
+                      OR current_user = 'fms_admin'
+                      OR auth.is_admin());
 
 SET ROLE fms_admin;
 
