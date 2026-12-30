@@ -179,7 +179,7 @@ pub fn verify_access_jwt(
 }
 
 /// 匿名路径白名单，不要求jwt，`/healthz`、`/api/auth/login`、`/api/auth/refresh`、
-/// `/api/auth/recovery`(含第二步`/api/auth/recovery/reset`)、`/api/auth/totp`/*、
+/// `/api/auth/recovery`(含第二步`/api/auth/recovery/reset`)、`/api/auth/totp/verify`、
 /// `/api/nt/ws`、`/api/public`/*，登录页背景配置与背景图匿名读取，其余`/api`/** 一律
 /// 要求认证，登录端点由限流单独保护，login tier。
 ///
@@ -195,9 +195,17 @@ pub fn is_anonymous_path(path: &str) -> bool {
             | "/api/auth/refresh"
             | "/api/auth/recovery"
             | "/api/auth/recovery/reset"
+            | "/api/auth/totp/verify"
             | "/api/nt/ws"
-    ) || path.starts_with("/api/auth/totp/")
-        || path.starts_with("/api/public/")
+    ) || path.starts_with("/api/public/")
+}
+
+/// 待改密令牌只允许完成改密闭环、登出和会话查询，业务页面和 TOTP 管理在读接口前即拒绝。
+fn is_pending_allowed_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/auth/change-password" | "/api/auth/logout" | "/api/auth/session"
+    )
 }
 
 /// 中间件，安全链第三层auth，匿名路径放行(`/api/nt/ws`仅真ws升级请求免jwt)，
@@ -333,9 +341,16 @@ pub async fn mw_auth(
         }
     };
 
-    // 角色白名单，claims.role必须为已登记角色，未知角色拒绝(防任意字符串
-    // 经X-FMS-Role注入使后端SET ROLE落空或误映射)
-    if !auth_cfg.allowed_roles.iter().any(|r| r == &claims.role) {
+    // 待改密令牌使用独立受限角色，只允许改密、登出和会话查询；其余角色仍按配置白名单。
+    let pending = claims.role == "pending";
+    if pending && !is_pending_allowed_path(&path) {
+        tracing::warn!(trace_id = %trace_id, path = %path, "待改密会话访问受限路径");
+        return error_response(
+            GatewayError::Forbidden("password change required".to_string()),
+            &trace_id,
+        );
+    }
+    if !pending && !auth_cfg.allowed_roles.iter().any(|r| r == &claims.role) {
         tracing::warn!(trace_id = %trace_id, path = %req.uri().path(), role = %claims.role, "认证失败：角色不在白名单");
         return error_response(GatewayError::Unauthorized, &trace_id);
     }
@@ -679,9 +694,9 @@ mod tests {
         assert!(is_anonymous_path("/api/auth/recovery/reset"));
         assert!(!is_anonymous_path("/api/auth/recovery/other"));
         assert!(is_anonymous_path("/api/auth/totp/verify"));
-        assert!(is_anonymous_path("/api/auth/totp/setup"));
-        assert!(is_anonymous_path("/api/auth/totp/enable"));
-        assert!(is_anonymous_path("/api/auth/totp/disable"));
+        assert!(!is_anonymous_path("/api/auth/totp/setup"));
+        assert!(!is_anonymous_path("/api/auth/totp/enable"));
+        assert!(!is_anonymous_path("/api/auth/totp/disable"));
         // 登录页公开端点，背景配置与背景图匿名读取
         assert!(is_anonymous_path("/api/public/login-background"));
         assert!(is_anonymous_path("/api/public/files/0190abcd-0000-7000-8000-000000000001"));
@@ -825,8 +840,7 @@ mod tests {
 
     #[tokio::test]
     async fn mw_auth_anonymous_path_injects_identity_when_valid_bearer() {
-        // /api/auth/totp/* 匿名白名单端点带有效Bearer令牌时须注入身份
-        // (后端RequestContext.requireUserId 强要身份)
+        // 受保护端点携带有效 Bearer 时注入身份并剥离客户端伪造头
         let state = test_state();
         let claims = Claims {
             sub: Uuid::now_v7(),
@@ -838,12 +852,12 @@ mod tests {
         let token = sign_token(&claims, b"test-jwt-secret");
         let app = auth_router(state.clone());
         let req = Request::builder()
-            .uri("/api/auth/totp/setup")
+            .uri("/api/gl/vouchers")
             .header(AUTHORIZATION, format!("Bearer {token}"))
             .body(Body::empty())
             .unwrap();
         let resp = app.clone().oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), axum::http::StatusCode::OK, "匿名路径带有效令牌应放行");
+        assert_eq!(resp.status(), axum::http::StatusCode::OK, "受保护路径带有效令牌应放行");
         let body = BodyExt::collect(resp.into_body())
             .await
             .unwrap()
@@ -851,11 +865,11 @@ mod tests {
         let text = String::from_utf8(body.to_vec()).unwrap();
         let (uid, rest) = text.split_once('|').expect("响应含 uid");
         let (role, _) = rest.split_once('|').expect("响应含 role");
-        assert_eq!(role, "operator", "匿名路径带有效令牌应注入角色");
-        assert_eq!(uid, claims.sub.to_string(), "匿名路径带有效令牌应注入用户 id");
+        assert_eq!(role, "operator", "受保护路径带有效令牌应注入角色");
+        assert_eq!(uid, claims.sub.to_string(), "受保护路径带有效令牌应注入用户 id");
         // 客户端伪造身份头必须被剥离，白名单重写
         let req = Request::builder()
-            .uri("/api/auth/totp/enable")
+            .uri("/api/gl/vouchers")
             .header(AUTHORIZATION, format!("Bearer {token}"))
             .header("x-fms-role", "admin")
             .header("x-fms-userid", "forged")
@@ -867,7 +881,7 @@ mod tests {
             .unwrap()
             .to_bytes();
         let text = String::from_utf8(body.to_vec()).unwrap();
-        assert_eq!(text, format!("{}|operator|", claims.sub), "伪造身份头须剥离后注入 Claims 身份");
+        assert_eq!(text, format!("{}|operator|{}", claims.sub, claims.sub), "伪造身份头须剥离后注入 Claims 身份");
         // 无效令牌则按匿名放行，不注入身份，不401
         let req = Request::builder()
             .uri("/api/auth/totp/verify")
@@ -1007,6 +1021,55 @@ mod tests {
             .to_bytes();
         let v: serde_json::Value = serde_json::from_slice(&body).expect("合法 JSON");
         assert_eq!(v["code"], 40100, "未知角色按未认证 40100 处理");
+    }
+
+    #[tokio::test]
+    async fn mw_auth_pending_role_only_reaches_password_change_closure() {
+        let state = test_state();
+        let claims = Claims {
+            sub: Uuid::now_v7(),
+            role: "pending".to_string(),
+            exp: now_secs() + 3600,
+            iss: None,
+            aud: None,
+        };
+        let token = sign_token(&claims, b"test-jwt-secret");
+        let app = auth_router(state);
+
+        for path in ["/api/gl/vouchers", "/api/auth/totp/setup"] {
+            let req = Request::builder()
+                .uri(path)
+                .header(AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                axum::http::StatusCode::FORBIDDEN,
+                "待改密令牌访问受限路径必须 403"
+            );
+        }
+
+        for path in [
+            "/api/auth/change-password",
+            "/api/auth/logout",
+            "/api/auth/session",
+        ] {
+            let req = Request::builder()
+                .uri(path)
+                .header(AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), axum::http::StatusCode::OK);
+            let body = BodyExt::collect(resp.into_body()).await.unwrap().to_bytes();
+            assert!(
+                String::from_utf8(body.to_vec())
+                    .unwrap()
+                    .starts_with(&format!("{}|pending|{}", claims.sub, claims.sub)),
+                "待改密闭环必须注入受限角色"
+            );
+        }
     }
 
     #[tokio::test]

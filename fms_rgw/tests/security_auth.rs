@@ -1204,9 +1204,10 @@ async fn protected_paths_401_without_token() {
 /// 【攻击】反向断言，匿名白名单必须放行(若误拒则`/healthz`探活与登录链路全断)，
 /// 同时验证白名单路径上的`X-FMS-*`头同样被剥离，防借道注入。
 /// 【防护层】auth层`is_anonymous_path`(`/healthz`、`/api/auth/login`、`/api/auth/refresh`、
-/// `/api/auth/recovery`、`/api/auth/totp`/*，`/api/nt/ws`仅真正的ws升级请求免jwt，
+/// `/api/auth/recovery`、`/api/auth/totp/verify`，`/api/nt/ws`仅真正的ws升级请求免jwt，
 /// 其query token由`ws_handler`自持校验，)+ 外层`mw_access_log`全量剥离`X-FMS-*`。
-/// 【预期】healthz/login/refresh/totp匿名200，`/healthz`不转上游，login + ws各到上游1次，
+/// 【预期】healthz/login/refresh/totp/verify匿名200，已认证的 TOTP 管理端点必须 401，
+/// `/healthz`不转上游，其余匿名端点与 ws 各到上游1次，
 /// 上游看不到客户端伪造的`X-FMS-*`。
 #[tokio::test]
 async fn anonymous_whitelist_passes_without_token() {
@@ -1220,15 +1221,18 @@ async fn anonymous_whitelist_passes_without_token() {
         .insert("x-fms-userid", "forged".parse().unwrap());
     let resp = oneshot(&router, with_ip(req, "127.0.0.1")).await;
     assert_eq!(resp.status(), StatusCode::OK, "login 匿名放行");
-    // -1，2fa/refresh/recovery端点匿名放行，access jwt签发前的登录闭环端点
+    // 2fa二次验证/refresh/recovery 是登录签发前的匿名闭环端点
     for path in [
         "/api/auth/refresh",
         "/api/auth/recovery",
         "/api/auth/totp/verify",
-        "/api/auth/totp/setup",
     ] {
         let resp = oneshot(&router, with_ip(with_json_body(path, "{}"), "127.0.0.1")).await;
         assert_eq!(resp.status(), StatusCode::OK, "{path} 匿名放行(X6-1)");
+    }
+    for path in ["/api/auth/totp/setup", "/api/auth/totp/enable"] {
+        let resp = oneshot(&router, with_ip(with_json_body(path, "{}"), "127.0.0.1")).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{path} 必须认证");
     }
     // /api/nt/ws，真正的ws升级请求 + 有效query token则放行并转发
     // (无token的升级请求由ws_handler 401，非升级http请求须走jwt，)
@@ -1245,8 +1249,8 @@ async fn anonymous_whitelist_passes_without_token() {
     let hits = mock.take_filtered("/api/");
     assert_eq!(
         hits.len(),
-        6,
-        "login + refresh + recovery + totp×2 + ws 各到上游一次"
+        5,
+        "login + refresh + recovery + totp/verify + ws 各到上游一次"
     );
     let login_hit = hits
         .iter()

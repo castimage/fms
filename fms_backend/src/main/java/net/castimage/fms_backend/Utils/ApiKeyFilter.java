@@ -46,11 +46,11 @@ public class ApiKeyFilter extends OncePerRequestFilter {
      */
     private static final List<String> ANONYMOUS_PATHS = List.of(
             "/api/auth/login", "/api/auth/refresh", "/api/auth/recovery",
-            "/api/auth/recovery/reset", "/api/nt/ws", "/api/public/login-background");
+            "/api/auth/recovery/reset", "/api/auth/totp/verify", "/api/nt/ws",
+            "/api/public/login-background");
 
     private static boolean isAnonymousPath(String path) {
-        return ANONYMOUS_PATHS.contains(path) || path.startsWith("/api/auth/totp/")
-                || path.startsWith("/api/public/files/");
+        return ANONYMOUS_PATHS.contains(path) || path.startsWith("/api/public/files/");
     }
 
     /** api-key 校验服务，SECURITY DEFINER 函数闸口 */

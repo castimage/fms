@@ -87,12 +87,15 @@ public class GatewaySignatureFilter extends OncePerRequestFilter {
      */
     private static final List<String> ANONYMOUS_PATHS = List.of(
             "/api/auth/login", "/api/auth/refresh", "/api/auth/recovery",
-            "/api/auth/recovery/reset", "/api/nt/ws", "/api/public/login-background");
+            "/api/auth/recovery/reset", "/api/auth/totp/verify", "/api/nt/ws",
+            "/api/public/login-background");
 
     private static boolean isAnonymousPath(String path) {
-        return ANONYMOUS_PATHS.contains(path) || path.startsWith("/api/auth/totp/")
-                || path.startsWith("/api/public/files/");
+        return ANONYMOUS_PATHS.contains(path) || path.startsWith("/api/public/files/");
     }
+
+    private static final List<String> PENDING_PATHS = List.of(
+            "/api/auth/change-password", "/api/auth/logout", "/api/auth/session");
 
     /** 是否 api-key 模式，携带非空 X-api-key，与网关 auth.rs trim 判空同口径，本过滤器跳过身份采信，交由 ApiKeyFilter 校验后注入 */
     private static boolean hasApiKey(HttpServletRequest request) {
@@ -261,6 +264,11 @@ public class GatewaySignatureFilter extends OncePerRequestFilter {
             if (jwtRole == null) {
                 log.warn("X-FMS-Role 不在白名单: role={}", role);
                 writeError(response, 401, 40100, "unknown role");
+                return;
+            }
+            if (jwtRole == JwtRole.PENDING && !PENDING_PATHS.contains(path)) {
+                log.warn("待改密会话访问受限路径: path={} userId={}", path, userId);
+                writeError(response, 403, 40300, "password change required");
                 return;
             }
         } else if (!isAnonymousPath(path) && !hasApiKey(request)) {

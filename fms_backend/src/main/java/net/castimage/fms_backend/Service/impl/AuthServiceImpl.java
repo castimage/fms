@@ -354,6 +354,9 @@ public class AuthServiceImpl implements AuthService {
             throw new NotFoundException("用户不存在");
         }
         JwtRole role = RequestContext.role() != null ? RequestContext.role() : resolveJwtRole(userId);
+        if (role == JwtRole.PENDING) {
+            role = resolveJwtRole(userId);
+        }
         return toSessionView(user, role);
     }
 
@@ -593,9 +596,10 @@ public class AuthServiceImpl implements AuthService {
         // 附录 B 首登改密闭环，must_change_pwd 与弱密码标记合并为同一改密要求信号
         boolean mustChange = requirePasswordChange || Boolean.TRUE.equals(user.getMustChangePwd());
         JwtRole role = resolveJwtRole(user.getId());
-        String access = signToken(user.getId(), role,
+        JwtRole tokenRole = mustChange ? JwtRole.PENDING : role;
+        String access = signToken(user.getId(), tokenRole,
                 fmsProperties.getJwt().getAccessTtl(), "access");
-        String refresh = signToken(user.getId(), role,
+        String refresh = signToken(user.getId(), tokenRole,
                 fmsProperties.getJwt().getRefreshTtl(), "refresh");
         return LoginResponse.success(access, refresh, toSessionView(user, role), mustChange);
     }

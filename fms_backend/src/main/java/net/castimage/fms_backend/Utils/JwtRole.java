@@ -12,7 +12,9 @@ public enum JwtRole {
     /** 报表只读 */
     REPORT("report"),
     /** 管理员（PG 层职责角色同样为 fms_operator，全量数据范围由 scope 注入保证） */
-    ADMIN("admin");
+    ADMIN("admin"),
+    /** 已认证但必须先完成强制改密的受限会话，仅可访问改密、登出和会话查询 */
+    PENDING("pending");
 
     private final String shortName;
 
@@ -51,6 +53,7 @@ public enum JwtRole {
             case "auditor" -> AUDITOR;
             case "report" -> REPORT;
             case "admin" -> ADMIN;
+            case "pending" -> PENDING;
             default -> null;
         };
     }
@@ -76,6 +79,7 @@ public enum JwtRole {
             case VIEWER -> "fms_viewer";
             case AUDITOR -> "fms_auditor";
             case REPORT -> "fms_report";
+            case PENDING -> "fms_viewer";
         };
     }
 }

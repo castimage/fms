@@ -18,6 +18,7 @@ class JwtRoleTest {
         assertEquals(JwtRole.AUDITOR, JwtRole.from("auditor"));
         assertEquals(JwtRole.REPORT, JwtRole.from("report"));
         assertEquals(JwtRole.ADMIN, JwtRole.from("admin"));
+        assertEquals(JwtRole.PENDING, JwtRole.from("pending"));
     }
 
     @Test
@@ -38,5 +39,6 @@ class JwtRoleTest {
         assertEquals("fms_auditor", JwtRole.AUDITOR.pgRole());
         assertEquals("fms_report", JwtRole.REPORT.pgRole());
         assertEquals("fms_operator", JwtRole.ADMIN.pgRole());
+        assertEquals("fms_viewer", JwtRole.PENDING.pgRole());
     }
 }
