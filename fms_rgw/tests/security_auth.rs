@@ -78,7 +78,7 @@ fn sign_value(v: &serde_json::Value, secret: &[u8]) -> String {
     jsonwebtoken::encode(
         &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
         v,
-        &jsonwebtoken::EncodingKey::from_secret(secret),
+        &jsonwebtoken::EncodingKey::from_secret(secret).expect("测试签名密钥非空"),
     )
     .expect("测试 token 签发")
 }
@@ -133,7 +133,7 @@ fn sign_value_with_alg(payload_json: &str, alg: jsonwebtoken::Algorithm) -> Stri
     jsonwebtoken::encode(
         &jsonwebtoken::Header::new(alg),
         &v,
-        &jsonwebtoken::EncodingKey::from_secret(LEGACY_HS256_SECRET),
+        &jsonwebtoken::EncodingKey::from_secret(LEGACY_HS256_SECRET).expect("测试签名密钥非空"),
     )
     .expect("测试 token 签发")
 }

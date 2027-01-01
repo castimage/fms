@@ -257,7 +257,7 @@ async fn forged_jwt_401() {
     let token = jsonwebtoken::encode(
         &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
         &payload,
-        &jsonwebtoken::EncodingKey::from_secret(b"wrong-key"),
+        &jsonwebtoken::EncodingKey::from_secret(b"wrong-key").expect("测试签名密钥非空"),
     )
     .expect("伪造 token 签发");
     let (status, _, body) = call(
